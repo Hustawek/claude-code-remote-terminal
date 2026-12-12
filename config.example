@@ -1,0 +1,77 @@
+# claude-code-remote-terminal settings. Copy this file to ~/.config/claude-code-remote-terminal/config on BOTH
+# machines (the server and the laptop) and change the values. The same file works on both: each
+# side reads the keys it needs and ignores the rest. Another path can be given with the
+# environment variable CLAUDE_CODE_REMOTE_TERMINAL_CONFIG.
+#
+# Format: one KEY=value per line (the file stays shell-sourceable). Lines starting with # and
+# blank lines are ignored; a value may be wrapped in "double" or 'single' quotes; no comments
+# after a value. A value starting with ~ means the home folder of the machine that uses it.
+# A key that is missing or empty (KEY=) gets the default named here, except where empty is
+# described as a choice of its own.
+
+# ---- Both machines -------------------------------------------------------------------------
+
+# Display name of the server in messages, window titles and notifications. Default: server
+SERVER_NAME=my-server
+
+# Host name the laptop uses for ssh, et and mosh to the server (an alias from ~/.ssh/config
+# works). Default: the value of SERVER_NAME
+SERVER_SSH_HOST=my-server
+
+# The server's MagicDNS name on your tailnet: `cc serve <port>` and opened localhost links become
+# https://<TAILNET_HOST>:<port>/. Required for `cc serve` and cc-browser; no default.
+TAILNET_HOST=my-server.example.ts.net
+
+# Folder on the server whose subfolders are the projects that `claude <folder>`, the pickers and
+# the phone environments offer. Its own name is the name of the root itself
+# (`cc env add projects`). Default: ~/projects
+PROJECTS_DIR=~/projects
+
+# Folder on the laptop that `cc mac-sync` copies a server repo into (<dir>/<repo name>).
+# Default: ~/remote-sync
+LAPTOP_SYNC_DIR=~/remote-sync
+
+# Home folders, only needed when they differ between the machines. A folder is matched by its
+# path relative to the home folder: ~/a/b on one machine is ~/a/b on the other.
+# LAPTOP_HOME is read on the server (default: the server's own home),
+# SERVER_HOME on the laptop (default: the laptop's own home).
+#LAPTOP_HOME=/Users/me
+#SERVER_HOME=/home/me
+
+# ---- Laptop only ---------------------------------------------------------------------------
+
+# How `claude` reaches the server by default: mosh or et (Eternal Terminal). `claude --et ...`
+# uses et for one call. Default: mosh
+TRANSPORT=mosh
+
+# Eternal Terminal port on the server. Default: 2022
+ET_PORT=2022
+
+# Address mosh-server should bind to on the server (`mosh-server new -i <ip>`), e.g. its
+# Tailscale IPv4 address from `tailscale ip -4`. Empty: mosh's default (all addresses).
+MOSH_SERVER_IP=
+
+# iTerm2 application, for its it2 and cc-status helpers. Default: /Applications/iTerm.app
+ITERM_APP=/Applications/iTerm.app
+
+# iTerm2 profile applied to a tab while it shows a server session (e.g. a dynamic profile with
+# its own tab icon); the tab's own profile comes back afterwards. Empty: the profile is never
+# changed. Default: empty
+ITERM_TAB_PROFILE=
+
+# iTerm2 user variable that holds the connection state for a status bar component
+# (\(user.<name>)). hf-bridge also uses it to find the windows connected to the server.
+# Letters, digits and _ only. Empty: not set. Default: ccremote
+ITERM_USER_VAR=ccremote
+
+# Python 3.9+ that runs hf-bridge and hf-mac-server. macOS remembers the Automation permission
+# (to read iTerm) per binary, so a Python that package upgrades don't replace keeps it.
+# Default: /usr/bin/python3
+LAPTOP_PYTHON=/usr/bin/python3
+
+# rsync used by `cc mac-sync` (3.x; the one macOS ships may lack options). Default:
+# /opt/homebrew/bin/rsync
+RSYNC=/opt/homebrew/bin/rsync
+
+# launchd label of the hf-bridge agent (also the plist's file name). Default: com.example.hf-bridge
+LAUNCHD_LABEL=com.example.hf-bridge

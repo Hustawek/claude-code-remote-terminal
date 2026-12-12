@@ -1,0 +1,10 @@
+# real settings never go into the repository (they belong in ~/.config/claude-code-remote-terminal/config)
+/config
+/config.local
+*.config
+!config.example
+# leftovers
+__pycache__/
+*.pyc
+.DS_Store
+*.before-claude-code-remote-terminal*

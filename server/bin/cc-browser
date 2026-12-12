@@ -1,0 +1,14 @@
+#!/bin/sh
+# BROWSER / xdg-open shim on the server: links open in the laptop's browser (mac open).
+# A localhost link means a server here: serve it over the tailnet (cc serve) and open that instead.
+# A login link whose redirect_uri is localhost needs its callback to reach the server: tunnel that port.
+url=$1
+case $url in
+  http://localhost:[0-9]*|http://127.0.0.1:[0-9]*)
+    rest=${url#http://*:}; port=${rest%%[!0-9]*}; path=${rest#"$port"}
+    served=$(cc serve "$port") || exit 1   # prints https://<TAILNET_HOST>:<port>/
+    url="${served%/}${path:-/}" ;;
+esac
+cb=$(printf %s "$url" | sed -nE 's#.*[?&]redirect_uri=https?(%3A|:)(%2F|/)(%2F|/)(localhost|127\.0\.0\.1)(%3A|:)([0-9]+).*#\6#Ip')
+[ -n "$cb" ] && cc-login-tunnel "$cb" >/dev/null 2>&1
+exec mac open "$url"

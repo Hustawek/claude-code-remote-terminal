@@ -1,0 +1,8 @@
+[Unit]
+Description=Claude session housekeeping (cc lifecycle): stop unused sessions, end orphaned clients, refresh the picker index
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/cc lifecycle
+# systemd's default PATH lacks ~/.local/bin (claude, cc-lifecycle, cc-sessions)
+Environment=PATH=%h/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin

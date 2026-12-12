@@ -1,0 +1,229 @@
+#!/usr/bin/env python3
+"""hf-mac-server - runs commands from the server's agents on this Mac, as this user (the `mac` command there).
+
+Started and kept alive by hf-bridge (its launchd agent), so commands run inside the logged-in GUI
+session: keychain/code signing, Simulator, `open` and app windows work. Listens only on
+~/.hf/mac.sock (0600); hf-bridge's own SSH connection laptop -> server forwards the server's
+~/.cache/cc/mac.sock here. No command filtering: anything this user can run, the server's agents can.
+  ~/.hf-mac-off exists   -> every request is refused (kill switch)
+  ~/Library/Logs/hf-mac.log  one line per command (no output)
+  ~/.hf/jobs/<id>.{json,log} background jobs (mac --bg)
+
+Frames both ways: 1 type byte + 4-byte big-endian length + payload.
+  client: q <json request>, then for run: i <stdin bytes>..., I (stdin EOF)
+  server: o <stdout>, e <stderr>, x <exit code as text>
+"""
+import asyncio, json, os, signal, struct, time
+from pathlib import Path
+
+HOME = Path.home()
+SOCK = HOME / ".hf/mac.sock"
+JOBS = HOME / ".hf/jobs"
+OFF = HOME / ".hf-mac-off"
+LOG = HOME / "Library/Logs/hf-mac.log"
+# login zsh (.zshenv/.zprofile: cargo, nvm, brew) + ~/.local/bin, which only .zshrc adds
+SHELL = ["/bin/zsh", "-lc", 'path=(~/.local/bin $path); eval "$HF_CMD"']
+EX_DISABLED = 77
+
+
+def log(sid, cwd, code, secs, cmd):
+    line = "%s sid=%s cwd=%s exit=%s %.1fs %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), sid or "-", cwd,
+                                                     code, secs, cmd.replace("\n", "\\n")[:1000])
+    with open(LOG, "a") as f:
+        f.write(line)
+
+
+async def read_frame(r):
+    head = await r.readexactly(5)
+    n = struct.unpack(">I", head[1:])[0]
+    return head[:1], await r.readexactly(n)
+
+
+def frame(kind, data):
+    if isinstance(data, str):
+        data = data.encode()
+    return kind + struct.pack(">I", len(data)) + data
+
+
+def workdir(cwd):
+    return cwd if cwd and os.path.isdir(cwd) else str(HOME)
+
+
+def alive(pid):
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def kill_group(pid, sig):
+    try:
+        os.killpg(pid, sig)
+    except OSError:
+        pass
+
+
+async def run(req, r, w):
+    cmd, cwd, sid = str(req.get("cmd", "")), req.get("cwd") or "", req.get("sid") or ""
+    wd = workdir(cwd)
+    if cwd and wd != cwd:
+        w.write(frame(b"e", "mac: %s doesn't exist on the laptop, running in ~\n" % cwd))
+    env = dict(os.environ, HF_CMD=cmd, HF_SESSION=sid)
+    start = time.time()
+    proc = await asyncio.create_subprocess_exec(*SHELL, cwd=wd, env=env, start_new_session=True,
+                                                stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+                                                stderr=asyncio.subprocess.PIPE)
+
+    async def pump(stream, kind):
+        while True:
+            chunk = await stream.read(65536)
+            if not chunk:
+                return
+            w.write(frame(kind, chunk))
+            await w.drain()
+
+    async def feed():
+        # stdin from the client; the client closing the connection kills the command
+        try:
+            while True:
+                kind, data = await read_frame(r)
+                if kind == b"i":
+                    proc.stdin.write(data)
+                    await proc.stdin.drain()
+                elif kind == b"I":
+                    proc.stdin.close()
+        except (asyncio.IncompleteReadError, ConnectionError, BrokenPipeError):
+            pass
+        if proc.returncode is None:
+            kill_group(proc.pid, signal.SIGTERM)
+            await asyncio.sleep(3)
+            kill_group(proc.pid, signal.SIGKILL)
+
+    feeder = asyncio.ensure_future(feed())
+    try:
+        await asyncio.gather(pump(proc.stdout, b"o"), pump(proc.stderr, b"e"))
+    except (ConnectionError, BrokenPipeError):
+        pass
+    code = await proc.wait()
+    if code < 0:
+        code = 128 - code  # killed by a signal: shell convention
+    log(sid, wd, code, time.time() - start, cmd)
+    feeder.cancel()
+    return code
+
+
+async def start_bg(req):
+    cmd, cwd, sid = str(req.get("cmd", "")), req.get("cwd") or "", req.get("sid") or ""
+    wd = workdir(cwd)
+    JOBS.mkdir(parents=True, exist_ok=True)
+    jid = time.strftime("%m%d-%H%M%S")
+    while (JOBS / (jid + ".json")).exists():
+        jid += "x"
+    with open(JOBS / (jid + ".log"), "ab") as out:
+        p = await asyncio.create_subprocess_exec(*SHELL, cwd=wd, env=dict(os.environ, HF_CMD=cmd, HF_SESSION=sid),
+                                                 stdin=asyncio.subprocess.DEVNULL, stdout=out,
+                                                 stderr=asyncio.subprocess.STDOUT, start_new_session=True)
+    (JOBS / (jid + ".json")).write_text(json.dumps({"pid": p.pid, "cmd": cmd, "cwd": wd, "sid": sid,
+                                                    "started": time.time()}))
+    log(sid, wd, "bg:" + jid, 0, cmd)
+    note = "" if not cwd or wd == cwd else "(%s doesn't exist on the laptop, running in ~)\n" % cwd
+    asyncio.ensure_future(p.wait())  # reap it when it ends (no zombie)
+    return note + "started job %s (pid %d). Output: mac logs %s; stop: mac stop %s\n" % (jid, p.pid, jid, jid)
+
+
+def job(jid):
+    if not jid or "/" in jid or jid.startswith("."):
+        return None
+    f = JOBS / (jid + ".json")
+    return json.loads(f.read_text()) if f.exists() else None
+
+
+def jobs_text():
+    lines = []
+    for f in sorted(JOBS.glob("*.json")) if JOBS.exists() else []:
+        j = json.loads(f.read_text())
+        if alive(j["pid"]):
+            lines.append("%s  pid %d  since %s  %s  $ %s" % (f.stem, j["pid"], time.strftime("%H:%M", time.localtime(j["started"])),
+                                                           j["cwd"], j["cmd"][:200]))
+    return "\n".join(lines) + "\n" if lines else "no running jobs\n"
+
+
+def logs_text(req):
+    j = job(req.get("id"))
+    if not j:
+        return None
+    data = (JOBS / (req["id"] + ".log")).read_bytes()
+    if not req.get("all"):
+        data = b"\n".join(data.split(b"\n")[-200:])
+    state = "running" if alive(j["pid"]) else "ended"
+    return data + ("\n[job %s %s]\n" % (req["id"], state)).encode()
+
+
+async def stop_job(req):
+    j = job(req.get("id"))
+    if not j:
+        return None
+    if not alive(j["pid"]):
+        return "job %s already ended\n" % req["id"]
+    kill_group(j["pid"], signal.SIGTERM)
+    for _ in range(50):
+        if not alive(j["pid"]):
+            break
+        await asyncio.sleep(0.1)
+    else:
+        kill_group(j["pid"], signal.SIGKILL)
+    log(j.get("sid"), j["cwd"], "stop:" + req["id"], 0, j["cmd"])
+    return "stopped job %s\n" % req["id"]
+
+
+async def handle(r, w):
+    code = 0
+    try:
+        kind, data = await read_frame(r)
+        req = json.loads(data)
+        op = req.get("op")
+        if op != "ping" and OFF.exists():
+            w.write(frame(b"e", "mac: disabled on the laptop (%s exists)\n" % OFF))
+            code = EX_DISABLED
+        elif op == "ping":
+            code = EX_DISABLED if OFF.exists() else 0
+        elif op == "run" and req.get("bg"):
+            w.write(frame(b"o", await start_bg(req)))
+        elif op == "run":
+            code = await run(req, r, w)
+        elif op == "jobs":
+            w.write(frame(b"o", jobs_text()))
+        elif op in ("logs", "stop"):
+            out = logs_text(req) if op == "logs" else await stop_job(req)
+            if out is None:
+                w.write(frame(b"e", "mac: no job %s (see mac jobs)\n" % req.get("id")))
+                code = 1
+            else:
+                w.write(frame(b"o", out))
+        else:
+            w.write(frame(b"e", "mac: unknown request\n"))
+            code = 2
+        w.write(frame(b"x", str(code)))
+        await w.drain()
+    except (asyncio.IncompleteReadError, ConnectionError, BrokenPipeError, ValueError):
+        pass
+    finally:
+        w.close()
+
+
+async def main():
+    SOCK.parent.mkdir(mode=0o700, exist_ok=True)
+    os.chmod(SOCK.parent, 0o700)
+    if SOCK.exists():
+        SOCK.unlink()
+    old = os.umask(0o177)
+    server = await asyncio.start_unix_server(handle, path=str(SOCK), limit=2 ** 20)
+    os.umask(old)
+    print(time.strftime("%Y-%m-%d %H:%M:%S"), "hf-mac-server listening on", SOCK, flush=True)
+    async with server:
+        await server.serve_forever()
+
+
+if __name__ == "__main__":
+    asyncio.run(main())

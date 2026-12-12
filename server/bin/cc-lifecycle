@@ -1,0 +1,275 @@
+#!/usr/bin/env python3
+"""cc-lifecycle - stop background sessions nobody uses any more (run every 5 min by cc-reap-idle.timer).
+
+Rules:
+  terminal session (opened through cc from a Mac window):
+    a Mac window shows it        -> never stopped
+    left with ← (its window is open, showing the agent view or another session)
+                                 -> stopped 24 h after the later of leaving / last message
+    window closed, idle          -> stopped 15 min after the later of closing / last message
+    window closed, worked or waited for input since closing -> stopped 24 h after the last message
+  any other session (phone)      -> stopped 24 h after the last message
+  working / waiting for input    -> never stopped while in that state
+Claude's own ~1 h idle stop would cut the 24 h cases short, so those sessions get an invisible
+window: a detached tmux session `cc-hold-<id>` running `claude attach` (marked CC_HOLDER=1).
+Which session a Mac window shows comes from the Mac (hf-bridge reads the session id off the status line
+in each iTerm window and sends `cc viewing`): after ← the window's process becomes the agent view, so
+`claude attach <id>` processes alone can't tell. While the Mac sleeps no report arrives and the last
+one stays, so sleep never stops anything.
+"""
+import json, os, re, subprocess, time
+from datetime import datetime
+from pathlib import Path
+
+
+def read_config():
+    """KEY=value lines of ~/.config/claude-code-remote-terminal/config or $CLAUDE_CODE_REMOTE_TERMINAL_CONFIG (see config.example).
+    The same small parser is in every Python script of claude-code-remote-terminal."""
+    path = os.environ.get("CLAUDE_CODE_REMOTE_TERMINAL_CONFIG") or os.path.expanduser("~/.config/claude-code-remote-terminal/config")
+    cfg = {}
+    try:
+        with open(path, encoding="utf-8") as f:
+            for line in f:
+                m = re.match(r"\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=(.*?)\s*$", line)
+                if m:
+                    key, val = m.groups()
+                    if len(val) >= 2 and val[0] == val[-1] and val[0] in "'\"":
+                        val = val[1:-1]
+                    cfg[key] = val
+    except OSError:
+        pass
+    return cfg
+
+
+def home_path(value, home):
+    """A setting's path: a leading ~ is the given home folder."""
+    return str(home) + value[1:] if value == "~" or value.startswith("~/") else value
+
+
+HOME = Path.home()
+ROOT = Path(home_path((read_config().get("PROJECTS_DIR") or "~/projects"), HOME))
+CACHE = HOME / ".cache" / "cc"
+ORIGIN = CACHE / "origin"   # <bgid> exists: opened from a Mac terminal (written by cc)
+CLOSED = CACHE / "closed"   # <bgid> holds the epoch its last Mac window closed (written by cc reap-tag)
+STATE = CACHE / "lifecycle.json"
+VIEWING = CACHE / "viewing.json"  # {"t": epoch, "windows": {"<mac tty>": "<short session id>" or ""}} (cc viewing)
+LOG = CACHE / "lifecycle.log"
+PROJECTS = HOME / ".claude" / "projects"
+SHORT, LONG = 15 * 60, 24 * 3600
+TAIL = 256 * 1024
+
+
+def log(msg):
+    with open(LOG, "a") as f:
+        f.write(f"{datetime.now():%Y-%m-%d %H:%M:%S} {msg}\n")
+
+
+def transcript(session_id):
+    """(time of the newest record, whether a tool call is still unanswered).
+    File mtimes can be reset by file sync, so time comes from the records. Claude reports `blocked`
+    for any wait for input, even an empty prompt; only an unanswered tool call (permission prompt,
+    question) means the session is really waiting for the user."""
+    last, pending = 0.0, set()
+    for path in PROJECTS.glob(f"*/{session_id}.jsonl"):
+        with open(path, "rb") as f:
+            size = f.seek(0, 2)
+            f.seek(max(0, size - TAIL))
+            data = f.read()
+        for line in data.split(b"\n"):
+            try:
+                rec = json.loads(line)
+            except ValueError:
+                continue
+            try:
+                last = max(last, datetime.fromisoformat(rec["timestamp"].replace("Z", "+00:00")).timestamp())
+            except (KeyError, ValueError, AttributeError, TypeError):
+                pass
+            content = (rec.get("message") or {}).get("content")
+            if rec.get("isSidechain") or not isinstance(content, list):
+                continue
+            for c in content:
+                if not isinstance(c, dict):
+                    continue
+                if c.get("type") == "tool_use":
+                    pending.add(c.get("id"))
+                elif c.get("type") == "tool_result":
+                    pending.discard(c.get("tool_use_id"))
+    return last, bool(pending)
+
+
+def attach_clients():
+    """bgid -> (window pids, holder pids) of running `claude attach <id>` clients."""
+    out = {}
+    for pid in subprocess.run(["pgrep", "-u", str(os.getuid()), "-f", "^claude attach "],
+                              capture_output=True, text=True).stdout.split():
+        try:
+            args = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
+            env = Path(f"/proc/{pid}/environ").read_bytes().split(b"\0")
+        except OSError:
+            continue
+        bgid = args[2].decode() if len(args) > 2 else ""
+        windows, holders = out.setdefault(bgid, ([], []))
+        (holders if b"CC_HOLDER=1" in env else windows).append(pid)
+    return out
+
+
+USAGE = CACHE / "usage.jsonl"
+
+
+def top_folder(cwd):
+    """First folder under the projects root ("" for the root itself, which is always first in the picker)."""
+    try:
+        parts = Path(cwd).relative_to(ROOT).parts
+    except ValueError:
+        return ""
+    return parts[0] if parts else ""
+
+
+def listening(port):
+    import socket
+    with socket.socket() as s:
+        s.settimeout(1)
+        return s.connect_ex(("127.0.0.1", port)) == 0
+
+
+def reap_serves(state):
+    """Turn off `cc serve` addresses whose dev server stopped (after two checks in a row, so restarts survive)."""
+    try:
+        cfg = json.loads(subprocess.run(["tailscale", "serve", "status", "--json"], capture_output=True,
+                                        text=True, timeout=15).stdout or "{}")
+    except (ValueError, subprocess.TimeoutExpired):
+        return
+    dead = set(state.get("_serve_dead", []))
+    now_dead = []
+    for host, web in (cfg.get("Web") or {}).items():
+        port = host.rsplit(":", 1)[-1]
+        target = ((web.get("Handlers") or {}).get("/") or {}).get("Proxy", "")
+        if not target.startswith("http://127.0.0.1:") or listening(int(target.rsplit(":", 1)[-1])):
+            continue
+        if port in dead:
+            subprocess.run(["tailscale", "serve", f"--https={port}", "off"], capture_output=True)
+            log(f"serve :{port} off (nothing listens on {target} any more)")
+        else:
+            now_dead.append(port)
+    state["_serve_dead"] = now_dead
+
+
+def from_phone(pid):
+    """True if the session process was spawned by a `claude remote-control` server."""
+    try:
+        ppid = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[1]
+        return b"remote-control" in Path(f"/proc/{ppid}/cmdline").read_bytes()
+    except (OSError, IndexError):
+        return False
+
+
+def hold(bgid):
+    if subprocess.run(["tmux", "has-session", "-t", f"cc-hold-{bgid}"], capture_output=True).returncode == 0:
+        return
+    subprocess.run(["tmux", "new-session", "-d", "-s", f"cc-hold-{bgid}", "-x", "120", "-y", "40",
+                    "-c", str(ROOT), f"env CC_HOLDER=1 claude attach {bgid}"])
+    log(f"{bgid} hold (invisible window)")
+
+
+def release(bgid):
+    if subprocess.run(["tmux", "kill-session", "-t", f"cc-hold-{bgid}"], capture_output=True).returncode == 0:
+        log(f"{bgid} release invisible window")
+
+
+def main():
+    for d in (ORIGIN, CLOSED):
+        d.mkdir(parents=True, exist_ok=True)
+    try:
+        sessions = json.loads(subprocess.run(["claude", "agents", "--json"], capture_output=True,
+                                             text=True, timeout=30).stdout or "x")
+    except (ValueError, subprocess.TimeoutExpired):
+        return  # can't see the sessions: do nothing rather than guess
+    try:
+        state = json.loads(STATE.read_text())
+    except (OSError, ValueError):
+        state = {}
+    clients = attach_clients()
+    try:
+        mac_windows = json.loads(VIEWING.read_text()).get("windows") or {}
+    except (OSError, ValueError):
+        mac_windows = {}
+    shown_on = {sid8: tty for tty, sid8 in mac_windows.items() if sid8}  # short session id -> Mac tty
+    now = time.time()
+    live = set()
+    for s in sessions:
+        bgid, sid = s.get("id"), s.get("sessionId")
+        if s.get("kind") == "interactive" and s.get("pid") and from_phone(s["pid"]):
+            # phone session (child of a claude-rc@ remote-control server): 24 h after the last message
+            logged = state.setdefault("_phone_logged", [])
+            if sid and sid not in logged:  # usage for the new-session picker order (cc-sessions folders)
+                folder = top_folder(s.get("cwd", ""))
+                if folder:
+                    with open(USAGE, "a") as f:
+                        f.write(json.dumps({"t": s.get("startedAt", now * 1000) / 1000, "folder": folder,
+                                            "via": "phone", "sid": sid}) + "\n")
+                logged.append(sid)
+                del logged[:-200]
+            last, _ = transcript(sid)
+            if s.get("status") == "idle" and last and now - last > LONG:
+                try:
+                    os.kill(s["pid"], 2)  # SIGINT: ends cleanly and disappears from the app; SIGTERM leaves a dead entry
+                    log(f"{s.get('name')} stopped (phone, idle {int((now - last) / 3600)} h > 24 h)")
+                except OSError:
+                    pass
+            continue
+        if s.get("kind") != "background" or not bgid or not s.get("pid"):
+            continue  # not a background session, or its process is already stopped
+        live.add(bgid)
+        st = state.setdefault(bgid, {})
+        windows, _ = clients.get(bgid, ([], []))
+        tty = shown_on.get((sid or "")[:8])
+        if windows or tty:
+            release(bgid)
+            (CLOSED / bgid).unlink(missing_ok=True)
+            st.clear()
+            if tty:
+                st["tty"] = tty  # the Mac window showing it, to tell ← (window still open) from a closed window
+            continue
+        if st.get("tty"):
+            if st["tty"] in mac_windows:  # its window is still open but shows something else: left with ←
+                st.setdefault("left", now)
+            elif not (CLOSED / bgid).exists():  # its window is gone: closed now
+                (CLOSED / bgid).write_text(str(now))
+            st.pop("tty")
+        terminal = (ORIGIN / bgid).exists()
+        last, pending = transcript(sid)
+        busy = s.get("state") == "working" or (s.get("state") == "blocked" and pending)
+        if busy:
+            st["worked"] = True
+        try:
+            closed = float((CLOSED / bgid).read_text())
+        except (OSError, ValueError):
+            closed = st.get("left") or st.setdefault("unattached_since", now)  # unknown: count from first sight
+        if s.get("state") == "working":
+            continue
+        limit = SHORT if terminal and not st.get("worked") and not st.get("left") else LONG
+        ref = max(last, closed)
+        if now - ref > limit:
+            release(bgid)
+            subprocess.run(["claude", "stop", bgid], capture_output=True)
+            # remove it too, like /end: the conversation stays resumable; rm refuses on its
+            # own when a worktree still holds unsaved or unpushed work, then the session just stays stopped
+            rm = subprocess.run(["claude", "rm", bgid], capture_output=True, text=True)
+            log(f"{bgid} stopped{' + removed' if rm.returncode == 0 else ' (rm refused: ' + (rm.stderr or rm.stdout).strip()[:200] + ')'}"
+                f" ({'terminal' if terminal else 'phone'}, {s.get('state')}, idle {int((now - ref) / 60)} min > {limit // 60} min)")
+            (CLOSED / bgid).unlink(missing_ok=True)
+            state.pop(bgid, None)
+        elif limit == LONG and not busy:
+            hold(bgid)  # finished + unattached: Claude's own ~1 h stop would end it early
+        else:
+            release(bgid)
+    for bgid in list(state):
+        if bgid not in live and not bgid.startswith("_"):
+            release(bgid)
+            state.pop(bgid)
+    reap_serves(state)
+    STATE.write_text(json.dumps(state))
+
+
+if __name__ == "__main__":
+    main()

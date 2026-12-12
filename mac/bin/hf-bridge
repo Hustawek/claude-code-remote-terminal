@@ -1,0 +1,282 @@
+#!/usr/bin/env python3
+"""hf-bridge - laptop side of claude-code-remote-terminal (a launchd agent, see mac/launchd/).
+
+Every ~2 s it pulls `cc mac-inbox` from the server over one shared SSH connection. Connections only go
+laptop -> server; nothing listens on the network.
+  mac:  a laptop shell for the server's agents. hf-bridge keeps hf-mac-server running (socket
+        ~/.hf/mac.sock) and a second SSH connection that forwards the server's ~/.cache/cc/mac.sock to it;
+        `mac '<cmd>'` there runs <cmd> here as this user, inside this GUI session. Links: `mac open <url>`.
+  sync: a session's worktree -> <LAPTOP_SYNC_DIR>/<repo> (a dev server running there reloads). Fully
+        automatic: whatever the server sends is mirrored, so a dev server there builds and runs that code.
+  status: a hook event of a server session -> iTerm's cc-status for the tab(s) showing it (tab dot,
+          status bar), exactly as for a local session
+  notify: a Mac notification (session needs you / finished while no tab shows it)
+  seen:   any Claude tab (local or on the server) showing "done" turns idle once it has been in front of
+          the user for ~2 s (iTerm itself only clears it on a keystroke)
+Settings: ~/.config/claude-code-remote-terminal/config (see config.example).
+"""
+import json, os, re, subprocess, time
+from pathlib import Path
+
+
+def read_config():
+    """KEY=value lines of ~/.config/claude-code-remote-terminal/config or $CLAUDE_CODE_REMOTE_TERMINAL_CONFIG (see config.example).
+    The same small parser is in every Python script of claude-code-remote-terminal."""
+    path = os.environ.get("CLAUDE_CODE_REMOTE_TERMINAL_CONFIG") or os.path.expanduser("~/.config/claude-code-remote-terminal/config")
+    cfg = {}
+    try:
+        with open(path, encoding="utf-8") as f:
+            for line in f:
+                m = re.match(r"\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=(.*?)\s*$", line)
+                if m:
+                    key, val = m.groups()
+                    if len(val) >= 2 and val[0] == val[-1] and val[0] in "'\"":
+                        val = val[1:-1]
+                    cfg[key] = val
+    except OSError:
+        pass
+    return cfg
+
+
+def home_path(value, home):
+    """A setting's path: a leading ~ is the given home folder."""
+    return str(home) + value[1:] if value == "~" or value.startswith("~/") else value
+
+
+HOME = Path.home()
+CONFIG = read_config()
+NAME = CONFIG.get("SERVER_NAME") or "server"           # for messages
+HOST = CONFIG.get("SERVER_SSH_HOST") or NAME           # ssh host of the server
+SERVER_HOME = home_path(CONFIG.get("SERVER_HOME") or str(HOME), HOME).rstrip("/")
+SERVER_ROOT = home_path(CONFIG.get("PROJECTS_DIR") or "~/projects", SERVER_HOME).rstrip("/")  # on the server
+SYNC_SETTING = CONFIG.get("LAPTOP_SYNC_DIR") or "~/remote-sync"
+TEST_ROOT = Path(home_path(SYNC_SETTING, HOME))
+RSYNC = CONFIG.get("RSYNC") or "/opt/homebrew/bin/rsync"
+PYTHON = home_path(CONFIG.get("LAPTOP_PYTHON") or "/usr/bin/python3", HOME)
+ITERM = Path(home_path(CONFIG.get("ITERM_APP") or "/Applications/iTerm.app", HOME))
+USER_VAR = CONFIG.get("ITERM_USER_VAR", "ccremote")  # empty: none
+if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", USER_VAR):
+    USER_VAR = ""  # empty or not a plain name: don't read it
+SSH = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ControlMaster=auto",
+       "-o", f"ControlPath={HOME}/.ssh/cm-hf-bridge", "-o", "ControlPersist=600"]
+CC_STATUS = ITERM / "Contents/Resources/utilities/cc-status"
+IT2 = ITERM / "Contents/Resources/utilities/it2"
+SEEN_AFTER = 2  # seconds a tab must stay in front before "done" counts as seen
+TAB_OK = re.compile(r"^w\d+t\d+p\d+:[0-9A-F-]+$")
+MAC_SERVER = [PYTHON, "-I", str(HOME / ".local/bin/hf-mac-server")]
+# own connection (not the shared ControlMaster), so a dropped tunnel never takes the inbox polling with it
+MAC_TUNNEL = ["ssh", "-N", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ControlPath=none",
+              "-o", "ExitOnForwardFailure=yes", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3",
+              "-R", f"{SERVER_HOME}/.cache/cc/mac.sock:{HOME}/.hf/mac.sock", HOST]
+SRC_OK = re.compile("^" + re.escape(SERVER_ROOT) + r"/[A-Za-z0-9._/@+-]+$")
+DEPS = ("package.json", "package-lock.json", "Cargo.toml", "Cargo.lock", "pyproject.toml", "uv.lock")
+VIEW_EVERY = 15        # seconds between iTerm scans
+VIEW_RESEND = 300      # resend an unchanged report this often
+VIEW_ID = re.compile(r"· ([0-9a-f]{8})\s*$")   # end of the server's status line
+# windows connected to the server carry the iTerm user variable the `claude` wrapper sets (ITERM_USER_VAR)
+VIEW_VAR = ('''
+        try
+          tell s to set v to (variable named "user.%s")
+        end try''' % USER_VAR) if USER_VAR else ""
+VIEW_SCRIPT = '''
+set out to ""
+tell application "iTerm2"
+  repeat with w in windows
+    repeat with t in tabs of w
+      repeat with s in sessions of t
+        set v to ""@VIEW_VAR@
+        set out to out & (tty of s) & (ASCII character 31) & v & (ASCII character 31) & (contents of s) & (ASCII character 30)
+      end repeat
+    end repeat
+  end repeat
+end tell
+return out
+'''.replace("@VIEW_VAR@", VIEW_VAR)
+
+
+def log(msg):
+    print(time.strftime("%Y-%m-%d %H:%M:%S"), msg, flush=True)
+
+
+def notify(text):
+    subprocess.run(["osascript", "-e", f"display notification {json.dumps(text)} with title {json.dumps(NAME)}"],
+                   capture_output=True)
+
+
+def deps_state(dest):
+    """Dependency manifests anywhere in the copy (path -> content), to tell when `npm install` is due."""
+    out = {}
+    for root, dirs, files in os.walk(dest):
+        dirs[:] = [d for d in dirs if d not in ("node_modules", "target", ".git")]
+        for f in files:
+            if f in DEPS:
+                p = Path(root) / f
+                out[str(p.relative_to(dest))] = p.read_bytes()
+    return out
+
+
+STARTED = {}
+
+
+def keep_running(proc, argv, name, log_to):
+    """(Re)start a child process that has exited (at most every 10 s); returns the Popen or None."""
+    if proc is not None and proc.poll() is None:
+        return proc
+    if time.time() - STARTED.get(name, 0) < 10:
+        return proc
+    if proc is not None:
+        log(f"{name} exited ({proc.returncode}), restarting")
+    STARTED[name] = time.time()
+    return subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=log_to, stderr=log_to)
+
+
+def do_status(tabs, hook):
+    for tab in tabs:
+        if not TAB_OK.match(str(tab)):
+            log(f"refused status tab {tab!r}")
+            continue
+        # cc-status picks the tab from TERM_SESSION_ID, as in a local session's hook
+        subprocess.run([str(CC_STATUS)], input=json.dumps(hook), text=True, capture_output=True,
+                       env={**os.environ, "TERM_SESSION_ID": tab}, timeout=10)
+
+
+def do_sync(src):
+    if not SRC_OK.match(src) or "/../" in src or src.endswith("/.."):
+        log(f"refused sync {src!r}")
+        return
+    repo = src.split("/.claude/worktrees/")[0]
+    dest = TEST_ROOT / Path(repo).name
+    first = not dest.exists()
+    dest.mkdir(parents=True, exist_ok=True)
+    before = deps_state(dest)
+    # mirror the worktree as it is (uncommitted edits too); gitignored files, .git, node_modules and
+    # build output are neither copied nor deleted, so the Mac's own installs and builds stay
+    r = subprocess.run([RSYNC, "-a", "--delete", "-e", " ".join(SSH),
+                        "--filter=:- .gitignore", "--exclude=.git", "--exclude=node_modules", "--exclude=target",
+                        "--exclude=.claude/worktrees", "--exclude=.DS_Store",
+                        f"{HOST}:{src}/", f"{dest}/"], capture_output=True, text=True)
+    if r.returncode != 0:
+        log(f"sync {src} failed: {r.stderr.strip()[-300:]}")
+        notify(f"Sync from {NAME} failed ({Path(repo).name})")
+        return
+    after = deps_state(dest)
+    changed = sorted(k for k in set(before) | set(after) if before.get(k) != after.get(k))
+    log(f"synced {src} -> {dest}" + (f" (dependencies changed: {', '.join(changed)})" if changed else ""))
+    if first:
+        notify(f"New test copy: {SYNC_SETTING}/{dest.name}. Run npm install there once, then tauri dev.")
+    elif changed:
+        notify(f"{dest.name}: dependencies changed ({', '.join(changed)}). Run npm install / restart tauri dev.")
+
+
+def it2(*args):
+    r = subprocess.run([str(IT2), *args], capture_output=True, text=True, timeout=10)
+    return r.stdout.strip() if r.returncode == 0 else None
+
+
+def focused_tab():
+    """The iTerm session in front of the user (None if iTerm isn't the frontmost app)."""
+    asn = subprocess.run(["lsappinfo", "front"], capture_output=True, text=True).stdout.strip()
+    front = subprocess.run(["lsappinfo", "info", "-only", "name", asn], capture_output=True, text=True).stdout if asn else ""
+    if '"iTerm2"' not in front:
+        return None
+    # AppleScript, not `it2 app get-focus`: that one can report a stale session
+    r = subprocess.run(["osascript", "-e", 'tell application "iTerm2" to return id of current session of current window'],
+                       capture_output=True, text=True, timeout=10)
+    sid = r.stdout.strip()
+    return sid if re.fullmatch(r"[0-9A-F-]{36}", sid) else None
+
+
+def mark_seen(sid):
+    """A tab the user has looked at: "done" -> idle, like a keystroke does in iTerm."""
+    try:
+        if json.loads(it2("session", "get-status", "-s", sid) or "{}").get("status") != "done":
+            return
+    except ValueError:
+        return
+    it2("session", "set-status", "-s", sid, "--status=idle", "--dot-color=#00d75f", "--text-color=#888888")
+    log(f"seen {sid}: done -> idle")
+
+
+def iterm_view():
+    """['ttys003=0123abcd', 'ttys005=-', …] for every iTerm window connected to the server; None = couldn't read."""
+    if subprocess.run(["pgrep", "-axq", "iTerm2"]).returncode != 0:
+        return []  # iTerm not running: no windows (never launch it from here)
+    r = subprocess.run(["osascript", "-e", VIEW_SCRIPT], capture_output=True, text=True, timeout=30)
+    if r.returncode != 0:
+        log(f"iTerm scan failed: {r.stderr.strip()[-200:]}")  # e.g. Automation permission not granted
+        return None
+    et_ttys = set()  # ttys running the et client to the server (also covers windows without the user var)
+    for line in subprocess.run(["ps", "-A", "-o", "tty=,command="], capture_output=True, text=True).stdout.splitlines():
+        tty, _, cmd = line.strip().partition(" ")
+        if re.search(r"(^|/)et\b.*" + re.escape(HOST), cmd):
+            et_ttys.add("tty" + tty if not tty.startswith("tty") else tty)
+    out = []
+    for rec in r.stdout.split("\x1e"):
+        parts = rec.split("\x1f")
+        if len(parts) != 3:
+            continue
+        tty, var, text = parts[0].strip().removeprefix("/dev/"), parts[1].strip(), parts[2]
+        if not re.fullmatch(r"ttys\d{3,4}", tty) or not (var or tty in et_ttys):
+            continue  # not a window connected to the server
+        sid = "-"
+        for line in [l for l in text.splitlines() if l.strip()][-8:]:  # status line sits at the bottom
+            m = VIEW_ID.search(line)
+            if m:
+                sid = m.group(1)
+        out.append(f"{tty}={sid}")
+    return sorted(out)
+
+
+def main():
+    log("hf-bridge started")
+    mac_log = open(HOME / "Library/Logs/hf-mac-server.log", "a")
+    server = tunnel = None
+    last_view, last_sent, last_scan = None, 0.0, 0.0
+    focus, focus_since = None, 0.0
+    while True:
+        server = keep_running(server, MAC_SERVER, "hf-mac-server", mac_log)
+        tunnel = keep_running(tunnel, MAC_TUNNEL, "mac tunnel", mac_log)
+        try:
+            r = subprocess.run(SSH + [HOST, "cc mac-inbox"], capture_output=True, text=True, timeout=60)
+        except subprocess.TimeoutExpired:
+            r = None
+        if r is None or r.returncode != 0:
+            time.sleep(15)  # server unreachable (asleep, offline): retry calmly
+            continue
+        for line in r.stdout.splitlines():
+            try:
+                req = json.loads(line)
+            except ValueError:
+                continue
+            if req.get("action") == "sync":
+                do_sync(str(req.get("src", "")))
+            elif req.get("action") == "status" and isinstance(req.get("hook"), dict):
+                do_status(req.get("tabs") or [], req["hook"])
+            elif req.get("action") == "notify":
+                notify(str(req.get("text", ""))[:200])
+                log(f"notified {str(req.get('text', ''))[:200]!r}")
+        try:
+            sid = focused_tab()
+            if sid != focus:
+                focus, focus_since = sid, time.time()
+            elif sid and time.time() - focus_since >= SEEN_AFTER:
+                mark_seen(sid)
+        except (subprocess.TimeoutExpired, OSError) as e:
+            log(f"focus check failed: {e}")
+        if time.time() - last_scan >= VIEW_EVERY:
+            last_scan = time.time()
+            try:
+                view = iterm_view()
+                if view is not None and (view != last_view or time.time() - last_sent > VIEW_RESEND):
+                    s = subprocess.run(SSH + [HOST, "cc viewing " + " ".join(view)], capture_output=True, text=True, timeout=30)
+                    if s.returncode == 0:
+                        if view != last_view:
+                            log(f"viewing {' '.join(view) or f'(no {NAME} windows)'}")
+                        last_view, last_sent = view, time.time()
+            except subprocess.TimeoutExpired:
+                log("iTerm scan or viewing report timed out")
+        time.sleep(2)
+
+
+if __name__ == "__main__":
+    main()

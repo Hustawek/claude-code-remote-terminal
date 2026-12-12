@@ -1,0 +1,170 @@
+#!/usr/bin/env python3
+"""mac - run a command on the laptop, as the user logged in there (server side of claude-code-remote-terminal).
+
+  mac '<shell command>'       one argument = zsh command line (pipes, &&, cd … all work)
+  mac <prog> <arg>...         several arguments = one command, each argument quoted (like exec)
+  mac --bg '<command>'        start a long job (tauri dev, …) and return its job id
+  mac jobs | mac logs <id> [--all] | mac stop <id>
+  mac ping                    is the laptop reachable?
+
+Runs in the same folder if it exists on the laptop (the folder's path relative to the home folder,
+under the laptop's home: LAPTOP_HOME in the config), else in ~.
+stdin is passed through; output and exit code come back. Exit 75 = laptop asleep/offline,
+77 = disabled on the laptop (~/.hf-mac-off).
+
+Path: ~/.cache/cc/mac.sock, forwarded by the laptop's hf-bridge (SSH laptop -> server) to the
+laptop's hf-mac-server. The socket only works while the laptop is awake.
+"""
+import json, os, re, shlex, socket, struct, sys, threading, time
+from pathlib import Path
+
+
+def read_config():
+    """KEY=value lines of ~/.config/claude-code-remote-terminal/config or $CLAUDE_CODE_REMOTE_TERMINAL_CONFIG (see config.example).
+    The same small parser is in every Python script of claude-code-remote-terminal."""
+    path = os.environ.get("CLAUDE_CODE_REMOTE_TERMINAL_CONFIG") or os.path.expanduser("~/.config/claude-code-remote-terminal/config")
+    cfg = {}
+    try:
+        with open(path, encoding="utf-8") as f:
+            for line in f:
+                m = re.match(r"\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=(.*?)\s*$", line)
+                if m:
+                    key, val = m.groups()
+                    if len(val) >= 2 and val[0] == val[-1] and val[0] in "'\"":
+                        val = val[1:-1]
+                    cfg[key] = val
+    except OSError:
+        pass
+    return cfg
+
+
+def home_path(value, home):
+    """A setting's path: a leading ~ is the given home folder."""
+    return str(home) + value[1:] if value == "~" or value.startswith("~/") else value
+
+SOCK = Path.home() / ".cache/cc/mac.sock"
+SEEN = Path.home() / ".cache/cc/mac-lastseen"  # touched by `cc mac-inbox`, which hf-bridge runs every ~2 s
+EX_OFFLINE = 75
+USAGE = __doc__.split("\n\n")[1]
+
+
+def frame(kind, data=b""):
+    if isinstance(data, str):
+        data = data.encode()
+    return kind + struct.pack(">I", len(data)) + data
+
+
+def read_exact(s, n):
+    buf = b""
+    while len(buf) < n:
+        chunk = s.recv(n - len(buf))
+        if not chunk:
+            raise ConnectionError("connection closed")
+        buf += chunk
+    return buf
+
+
+def read_frame(s):
+    head = read_exact(s, 5)
+    return head[:1], read_exact(s, struct.unpack(">I", head[1:])[0])
+
+
+def offline(why):
+    try:
+        ago = int(time.time() - SEEN.stat().st_mtime)  # the server's clock may be in another zone: say "ago"
+        seen = "last seen %s ago" % ("%ds" % ago if ago < 120 else "%dm" % (ago // 60) if ago < 7200 else "%dh" % (ago // 3600))
+        if ago < 30:
+            sys.stderr.write("mac: the laptop is awake but its mac connection is down (%s); it reconnects "
+                             "within ~15 s, retry then. Nothing was run.\n" % why)
+            sys.exit(EX_OFFLINE)
+    except OSError:
+        seen = "never seen"
+    sys.stderr.write("mac: the laptop is asleep or offline (%s; %s). Nothing was run.\n" % (seen, why))
+    sys.exit(EX_OFFLINE)
+
+
+def connect(req, timeout):
+    s = socket.socket(socket.AF_UNIX)
+    s.settimeout(timeout)
+    try:
+        s.connect(str(SOCK))
+    except OSError as e:
+        offline("no connection: %s" % e.strerror)
+    s.sendall(frame(b"q", json.dumps(req)))
+    return s
+
+
+def main():
+    args = sys.argv[1:]
+    if not args or args[0] in ("-h", "--help"):
+        print(USAGE)
+        sys.exit(0 if args else 2)
+    # the first round trip is a ping: a sleeping laptop leaves a half-open SSH connection behind
+    p = connect({"op": "ping"}, 5)
+    try:
+        kind, data = read_frame(p)
+    except (OSError, ConnectionError) as e:
+        offline("no answer within 5 s" if isinstance(e, socket.timeout) else str(e))
+    p.close()
+    if args == ["ping"]:
+        print("laptop reachable" if data == b"0" else "laptop reachable, but disabled (~/.hf-mac-off)")
+        sys.exit(int(data))
+
+    try:
+        cwd = os.getcwd()
+    except OSError:
+        cwd = ""  # folder deleted under us: run in ~
+    home = str(Path.home())
+    laptop_home = home_path(read_config().get("LAPTOP_HOME") or home, home).rstrip("/") or "/"
+    if cwd == home or cwd.startswith(home.rstrip("/") + "/"):
+        cwd = laptop_home + cwd[len(home):]  # same path relative to the home folder, on the laptop
+    req = {"cwd": cwd, "sid": os.environ.get("CLAUDE_CODE_SESSION_ID", "")}
+    if args[0] == "jobs":
+        req["op"] = "jobs"
+    elif args[0] in ("logs", "stop") and len(args) >= 2:
+        req.update(op=args[0], id=args[1], all="--all" in args[2:])
+    else:
+        if args[0] == "--bg":
+            req["bg"] = True
+            args = args[1:]
+            if not args:
+                sys.exit(USAGE)
+        req.update(op="run", cmd=args[0] if len(args) == 1 else shlex.join(args))
+    s = connect(req, None)
+
+    if req.get("op") == "run" and not req.get("bg"):
+        def feed():
+            try:
+                if not sys.stdin.isatty():
+                    while True:
+                        chunk = os.read(0, 65536)
+                        if not chunk:
+                            break
+                        s.sendall(frame(b"i", chunk))
+                s.sendall(frame(b"I"))
+            except OSError:
+                pass
+        threading.Thread(target=feed, daemon=True).start()
+
+    out, err = sys.stdout.buffer, sys.stderr.buffer
+    try:
+        while True:
+            kind, data = read_frame(s)
+            if kind == b"o":
+                out.write(data)
+                out.flush()
+            elif kind == b"e":
+                err.write(data)
+                err.flush()
+            elif kind == b"x":
+                sys.exit(int(data))
+    except ConnectionError:
+        sys.stderr.write("mac: connection to the laptop lost; the command may have been killed\n")
+        sys.exit(EX_OFFLINE)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        sys.exit(130)

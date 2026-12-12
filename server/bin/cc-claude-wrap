@@ -1,0 +1,14 @@
+#!/bin/sh
+# CLAUDE_CODE_PROCESS_WRAPPER for the phone environments (cc rc-run). A `claude remote-control`
+# server starts each session from its own version file (~/.local/share/claude/versions/<v>);
+# after an update deletes that file every start fails with ENOENT. Then start the current
+# claude with the same arguments instead. Contract: https://code.claude.com/docs/en/corporate-launcher
+case "$1" in
+  "$HOME"/.local/share/claude/versions/*)
+    if [ ! -x "$1" ]; then
+      current=$(/usr/bin/readlink -f "$HOME/.local/bin/claude") || exit 127
+      shift
+      set -- "$current" "$@"
+    fi ;;
+esac
+exec "$@"

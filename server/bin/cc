@@ -1,0 +1,574 @@
+#!/usr/bin/env bash
+# cc - Claude Code sessions on the server. Called by the laptop's `claude` wrapper over mosh or
+# Eternal Terminal. Settings: ~/.config/claude-code-remote-terminal/config (see config.example); <projects>
+# below is its PROJECTS_DIR.
+#   cc pick            fzf over the <projects> folders, then cc new
+#   cc new [folder]    new background session in <projects>/<folder>, attached
+#   cc open <id>       open one conversation by id (prefix ok): attach / wake / resume / move from phone
+#   cc resume [folder] picker over every conversation (● running, ◐ paused, ○ stopped), via cc-sessions;
+#                      typing searches titles first, then the conversations' text; ctrl-o reads one full screen
+#   cc agents          built-in agent view
+#   cc env ls|add|rm   phone environments (claude-rc@<folder> units running `claude remote-control`)
+#   cc end-self        stop the session that runs this (the /end skill)
+#   cc revive [sid]    list stopped conversations / bring one back as a background session (the /revive skill)
+#   cc serve <port>    dev server on 127.0.0.1:<port> -> https://<TAILNET_HOST>:<port> (tailnet only)
+#   cc mac-sync [dir]  copy this worktree to the laptop's <LAPTOP_SYNC_DIR>/<repo> (a dev server there reloads)
+#   cc mac-inbox       (for hf-bridge) take pending laptop requests
+#   cc viewing <tty=id>...  (for hf-bridge) which session each laptop window shows (read off the status line)
+#   cc status-event    (hook) hook JSON -> iTerm tab status on the laptop, or a laptop notification
+#   cc trust <dir>     pre-accept workspace trust (used by claude-rc@ units too)
+#   cc reap-tag <tag>  end the client of a laptop terminal window that was closed (sent by the wrapper on SIGHUP)
+#   cc tag-status|reattach <tag>  after a cut connection the laptop window comes back to the same session
+#   cc reap-idle       end orphaned attach/agents clients whose terminal has been idle for 7 days
+#   cc lifecycle       reap-idle + search index / claude.ai titles (cc-sessions refresh) + cc-lifecycle (stop
+#                      unused sessions); every 5 min via cc-reap-idle.timer
+#   cc config [KEY]    print the settings in effect (or one value)
+set -euo pipefail
+
+# Settings: KEY=value lines (see config.example). Read, not sourced, so a stray line can't run code.
+CONFIG=${CLAUDE_CODE_REMOTE_TERMINAL_CONFIG:-$HOME/.config/claude-code-remote-terminal/config}
+declare -A CFG=()
+if [ -r "$CONFIG" ]; then
+  while IFS= read -r line || [ -n "$line" ]; do
+    [[ $line =~ ^[[:space:]]*(export[[:space:]]+)?([A-Za-z_][A-Za-z0-9_]*)=(.*)$ ]] || continue
+    key=${BASH_REMATCH[2]} val=${BASH_REMATCH[3]}
+    while [[ $val == *[[:space:]] ]]; do val=${val%?}; done
+    case $val in \"*\"|\'*\') val=${val:1:${#val}-2} ;; esac
+    CFG[$key]=$val
+  done < "$CONFIG"
+fi
+# a leading ~ in a setting is this machine's home
+home_path() { case $1 in "~") printf '%s' "$HOME" ;; "~/"*) printf '%s' "$HOME/${1#"~/"}" ;; *) printf '%s' "$1" ;; esac; }
+SERVER_NAME=${CFG[SERVER_NAME]:-server}
+SERVER_SSH_HOST=${CFG[SERVER_SSH_HOST]:-$SERVER_NAME}
+TS_HOST=${CFG[TAILNET_HOST]-}
+ROOT_SETTING=${CFG[PROJECTS_DIR]:-'~/projects'}   # as written, for messages
+ROOT=$(home_path "$ROOT_SETTING"); [ "$ROOT" = / ] || ROOT=${ROOT%/}
+ROOT_NAME=${ROOT##*/}                              # `cc env add <ROOT_NAME>` = the root itself
+SYNC_SETTING=${CFG[LAPTOP_SYNC_DIR]:-'~/remote-sync'}
+LAPTOP_HOME=$(home_path "${CFG[LAPTOP_HOME]:-$HOME}"); LAPTOP_HOME=${LAPTOP_HOME%/}
+TAGS="$HOME/.cache/cc/tags"
+
+# Record this process under the Mac window's tag; exec keeps the pid, so reap-tag can find the client.
+tag_self() {
+  [ -n "${CC_TAG:-}" ] || return 0
+  mkdir -p "$TAGS" && echo $$ > "$TAGS/$CC_TAG"
+}
+
+# Sessions opened from a Mac terminal follow the terminal rules in cc-lifecycle.
+mark_terminal() {
+  mkdir -p "$HOME/.cache/cc/origin" && touch "$HOME/.cache/cc/origin/$1"
+}
+
+trust() {
+  local dir cfg="$HOME/.claude.json"
+  dir=$(realpath "$1")
+  jq -e --arg d "$dir" '.projects[$d].hasTrustDialogAccepted == true' "$cfg" >/dev/null 2>&1 && return 0
+  jq --arg d "$dir" '.projects[$d].hasTrustDialogAccepted = true' "$cfg" > "$cfg.cc-tmp"
+  chmod 600 "$cfg.cc-tmp" && mv "$cfg.cc-tmp" "$cfg"
+}
+
+folder_dir() {
+  local dir="$ROOT${1:+/$1}"
+  [ -d "$dir" ] || { echo "cc: ${1} isn't on $SERVER_NAME yet (no $dir). Clone or copy it there first." >&2; exit 1; }
+  printf '%s\n' "$dir"
+}
+
+cmd_new() {
+  local dir out id
+  dir=$(folder_dir "${1:-}")
+  trust "$dir"
+  out=$(cd "$dir" && claude --bg </dev/null)
+  # usage for the picker order (cc-sessions folders); the root itself is always first anyway
+  [ -z "${1:-}" ] || printf '{"t": %s, "folder": "%s", "via": "mac"}\n' "$(date +%s)" "${1%%/*}" >> "$HOME/.cache/cc/usage.jsonl"
+  attach_from "$out"
+}
+
+# Attach to the session id printed by `claude --bg`.
+# Its "backgrounded · <id>" line names the new session; other lines may mention other sessions too
+# (e.g. "note: session X is already running …, so this started a copy as Y. `claude attach X` …").
+attach_from() {
+  local id plain
+  plain=$(sed 's/\x1b\[[0-9;]*m//g' <<<"$1")
+  id=$(grep -oE 'backgrounded · [0-9a-f]+' <<<"$plain" | awk '{print $3}' | head -1)
+  [ -n "$id" ] || id=$(grep -oE 'claude attach [0-9a-f]+ +open in this terminal' <<<"$plain" | awk '{print $3}' | head -1)
+  [ -n "$id" ] || { printf '%s\n' "$1" >&2; exit 1; }
+  attach_session "$id"
+}
+
+# Attach this Mac window (CC_TAG) to a session. The tag remembers the session so a cut connection
+# can come back to it (cc reattach); a normal exit (code 0, e.g. Ctrl-Z) marks the window as done,
+# a hangup (129 when ET restarts) doesn't.
+attach_session() {
+  local id=$1 rc=0
+  tag_self
+  [ "$id" = agents ] || mark_terminal "$id"
+  if [ -n "${CC_TAG:-}" ]; then
+    echo "$id" > "$TAGS/$CC_TAG.bgid"
+    rm -f "$TAGS/$CC_TAG.exit"
+    # the Mac window's iTerm tab (its TERM_SESSION_ID), for cc status-event
+    [[ ${CC_ITERM:-} =~ ^w[0-9]+t[0-9]+p[0-9]+:[0-9A-F-]+$ ]] && echo "$CC_ITERM" > "$TAGS/$CC_TAG.iterm"
+  fi
+  # ← leaves the session for the agent view, which opens in the cwd: use the trusted root, not $HOME
+  cd "$ROOT"
+  # Tab title = the session name: Claude sends its own title only when the session changes state, not on
+  # attach, so an idle session would leave the tab untitled ("mosh-client"). Claude's later titles replace it.
+  if [ "$id" != agents ]; then
+    local name
+    name=$(claude agents --json --all </dev/null 2>/dev/null | jq -r --arg i "$id" \
+      'first(.[] | select(.id == $i) | .name // empty)' 2>/dev/null) || name=""
+    [ -z "$name" ] || printf '\033]0;%s\007' "$name"
+  fi
+  if [ "$id" = agents ]; then claude agents || rc=$?; else claude attach "$id" || rc=$?; fi
+  [ $rc -ne 0 ] || [ -z "${CC_TAG:-}" ] || touch "$TAGS/$CC_TAG.exit"
+  exit $rc
+}
+
+# For the Mac wrapper after et ended: done (normal exit or never attached), running (old client
+# still alive: orphaned by a cut connection) or lost (cut). Anything but done -> cc reattach.
+cmd_tag_status() {
+  local t=$1 pid
+  if [ ! -f "$TAGS/$t.bgid" ] || [ -f "$TAGS/$t.exit" ]; then echo done; return; fi
+  pid=$(cat "$TAGS/$t" 2>/dev/null) || pid=""
+  if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then echo running; else echo lost; fi
+}
+
+cmd_reattach() {
+  local t=$1 id pid
+  id=$(cat "$TAGS/$t.bgid" 2>/dev/null) || { echo "cc: nothing to reattach"; exit 0; }
+  pid=$(cat "$TAGS/$t" 2>/dev/null) || pid=""
+  # end the orphaned client of the cut connection (only if it is still our cc)
+  if [ -n "$pid" ] && grep -q "cc" "/proc/$pid/cmdline" 2>/dev/null; then
+    pkill -TERM -P "$pid" 2>/dev/null || true
+    kill -TERM "$pid" 2>/dev/null || true
+  fi
+  if [ "$id" != agents ] && ! claude agents --json --all </dev/null | jq -e --arg i "$id" 'any(.[]; .id == $i)' >/dev/null; then
+    echo "cc: session $id no longer exists"; touch "$TAGS/$t.exit"; exit 0
+  fi
+  attach_session "$id"
+}
+
+cmd_pick() {
+  local choice
+  tag_self
+  # root first, then most used (cc-sessions folders); the cursor starts on the most used folder
+  choice=$( { echo "~ ($ROOT_NAME root)"; cc-sessions folders; } \
+    | fzf --prompt='folder> ' --height=60% --reverse --tiebreak=index --bind 'load:pos(2)') || exit 0
+  [ "$choice" = "~ ($ROOT_NAME root)" ] && choice=""
+  cmd_new "$choice"
+}
+
+# fzf doesn't filter itself (--disabled): every keystroke reloads `cc-sessions search` (title matches,
+# then text matches) from the rows saved in $CC_PICK when the picker opened. The preview wraps its own
+# lines (fzf 0.44 scrolls by unwrapped lines) and `follow` shows its end: the conversation's last message,
+# or the first match when searching. ~2 keeps the title and folder at the top.
+cmd_resume() {
+  local sel kind sid bgid cwd path warn answer
+  [ -z "${1:-}" ] || folder_dir "$1" >/dev/null
+  export CC_FOLDER="${1:-}"
+  CC_PICK=$(mktemp -d "$HOME/.cache/cc/pick.XXXXXX"); export CC_PICK
+  trap 'rm -rf "$CC_PICK"' EXIT
+  tag_self
+  while :; do
+    sel=$(cc-sessions list "$CC_FOLDER" | fzf --ansi --disabled --delimiter='\t' --with-nth=7 --no-sort --reverse \
+      --prompt='resume> ' --header='enter open · type to search · ctrl-o full screen · ctrl-x stop a running session · esc quit' \
+      --preview='cc-sessions preview {5} {q}' --preview-window='right,45%,nowrap,follow,~2' \
+      --bind 'change:reload(cc-sessions search "$CC_FOLDER" {q})+first' \
+      --bind 'ctrl-o:execute(cc-sessions view {5} {q})' \
+      --bind 'ctrl-x:execute-silent([ {1} = run ] && cc stop-row {2} {3})+reload(cc-sessions list "$CC_FOLDER" {q})') || exit 0
+    open_row "$sel" || continue
+  done
+}
+
+# Open one `cc-sessions list` row in this window: attach (running), wake (paused), resume as a background
+# session (stopped), or move it here (phone). Returns 1 if the user backed out.
+open_row() {
+  local kind sid bgid cwd path warn answer
+  IFS=$'\t' read -r kind sid bgid cwd path warn _ <<<"$1"
+  if [ "$kind" = gone ]; then
+    read -rp "$cwd doesn't exist on $SERVER_NAME. Enter to go back " _; return 1
+  fi
+  if [ "$warn" != - ]; then
+    read -rp "Written in the last 2 minutes but not running here, so it's probably open on the Mac. Open anyway? [y/N] " answer
+    [[ $answer == [yY]* ]] || return 1
+  fi
+  case $kind in
+    run|idle) [ ${#OPEN_FLAGS[@]} -eq 0 ] || echo "(${OPEN_FLAGS[*]} ignored: the session is already running)" >&2 ;;
+  esac
+  case $kind in
+    run) if [ "$bgid" = - ]; then move_phone "$sid" "$cwd" || return 1; else attach_session "$bgid"; fi ;;
+    idle) attach_session "$bgid" ;;
+    old) trust "$cwd"; attach_from "$(cd "$cwd" && claude --bg --resume "$sid" "${OPEN_FLAGS[@]}" </dev/null 2>&1)" ;;
+  esac
+}
+
+# Open a conversation by id (full session id, a prefix of it, or a background session id), e.g. the
+# `claude -r <id>` that /branch prints. Same behaviour as picking it in `cc resume`.
+OPEN_FLAGS=()
+cmd_open() {
+  [[ ${1:-} == /* ]] && shift  # `cc open <macdir> <id> [flags…]` from the Mac wrapper: a conversation has its own folder
+  local id=${1:-} rows n
+  OPEN_FLAGS=("${@:2}")
+  [[ $id =~ ^[0-9a-f-]{4,36}$ ]] || { echo "cc open: give a conversation id (as /branch or claude agents prints it)" >&2; exit 2; }
+  tag_self
+  # an exact conversation id wins; otherwise a prefix of one, or a background session id
+  rows=$(cc-sessions list | awk -F'\t' -v i="$id" '$2 == i')
+  [ -n "$rows" ] || rows=$(cc-sessions list | awk -F'\t' -v i="$id" 'index($2, i) == 1 || $3 == i')
+  n=$(grep -c . <<<"$rows" || true)
+  if [ "$n" -eq 0 ]; then echo "cc open: no conversation $id on $SERVER_NAME" >&2; exit 1; fi
+  if [ "$n" -gt 1 ]; then
+    echo "cc open: $id matches $n conversations; use more of the id:" >&2
+    cut -f2,7 <<<"$rows" | sed 's/\x1b\[[0-9;]*m//g' >&2; exit 1
+  fi
+  open_row "$rows" || exit 0
+}
+
+# A session started from the phone app is a child of a `claude remote-control` server, not a background
+# session, so no window can attach to it. Move it: end it on the phone (SIGINT, like the app's End and
+# /end), then resume the conversation as a background session here (still visible in the app).
+phone_pid() {
+  claude agents --json </dev/null | jq -r --arg s "$1" '.[] | select(.sessionId == $s and .kind != "background") | "\(.pid) \(.state // "")"' | head -1
+}
+
+move_phone() {
+  local sid=$1 cwd=$2 pid state answer i
+  read -r pid state <<<"$(phone_pid "$sid")"
+  [ -n "$pid" ] || { read -rp "That session isn't running any more. Enter to go back " _; return 1; }
+  if [ "$state" = working ]; then
+    read -rp "It is working on the phone right now; moving it would interrupt it. Enter to go back " _; return 1
+  fi
+  read -rp "This session runs from the phone app. Move it to this window? It ends there and continues here (still visible in the app). [y/N] " answer
+  [[ $answer == [yY]* ]] || return 1
+  kill -INT "$pid" 2>/dev/null || true
+  for i in $(seq 30); do kill -0 "$pid" 2>/dev/null || break; sleep 0.5; done
+  kill -0 "$pid" 2>/dev/null && { read -rp "It didn't end on the phone; not moving it. Enter to go back " _; return 1; }
+  trust "$cwd"
+  attach_from "$(cd "$cwd" && claude --bg --resume "$sid" </dev/null 2>&1)"
+}
+
+# Ctrl-X in the resume picker: stop a running session (background: claude stop; phone: SIGINT like /end).
+cmd_stop_row() {
+  local sid=$1 bgid=$2 pid
+  if [ "$bgid" != - ]; then claude stop "$bgid"; return; fi
+  read -r pid _ <<<"$(phone_pid "$sid")"
+  [ -n "$pid" ] && kill -INT "$pid"
+}
+
+# The Mac wrapper sends `claude -c/--model/-p/…` with the Mac's $PWD first. A folder under the laptop's
+# home (LAPTOP_HOME) is the same path under this server's home; one that isn't on the server falls back
+# to the projects root (note on stderr).
+mac_dir() {
+  local dir=${1:-}
+  case $dir in
+    "$LAPTOP_HOME") dir=$HOME ;;
+    "$LAPTOP_HOME"/*) dir=$HOME/${dir#"$LAPTOP_HOME"/} ;;
+  esac
+  if [[ $dir == /* && -d $dir ]]; then printf '%s\n' "$dir"
+  else echo -e "\e[2m(${1:-?} isn't on $SERVER_NAME; using $ROOT_SETTING)\e[0m" >&2; printf '%s\n' "$ROOT"; fi
+}
+
+# `claude -c [flags…]`: the newest conversation in this folder (a running one first), opened like cc open;
+# none there yet -> a new session like cc start.
+cmd_continue() {
+  local dir row
+  dir=$(mac_dir "${1:-}"); shift || true
+  tag_self
+  row=$(cc-sessions list | awk -F'\t' -v d="$dir" '$4 == d && $1 != "gone"' | head -1)
+  if [ -z "$row" ]; then cmd_start "$dir" "$@"; return; fi
+  OPEN_FLAGS=("$@")
+  open_row "$row" || exit 0
+}
+
+# `claude [flags…] ["prompt"]`: a new background session with those flags, so it is managed like any other.
+cmd_start() {
+  local dir out top
+  dir=$(mac_dir "${1:-}"); shift || true
+  trust "$dir"
+  out=$(cd "$dir" && claude --bg "$@" </dev/null 2>&1)
+  if [[ $dir == "$ROOT"/* ]]; then
+    top=${dir#"$ROOT"/}; top=${top%%/*}
+    printf '{"t": %s, "folder": "%s", "via": "mac"}\n' "$(date +%s)" "$top" >> "$HOME/.cache/cc/usage.jsonl"
+  fi
+  attach_from "$out"
+}
+
+# `claude -p …`, `--version`, `mcp …`, …: plain claude in that folder (the Mac calls this over ssh, so pipes work).
+cmd_run() {
+  local dir
+  dir=$(mac_dir "${1:-}"); shift || true
+  cd "$dir" && exec claude "$@"
+}
+
+cmd_agents() {
+  attach_session agents
+}
+
+# Phone environments: one `claude remote-control` server per folder (systemd user unit claude-rc@<name>).
+# <name> is a folder in the projects root, or the root's own name for the root itself.
+env_dir() {
+  if [ "$1" = "$ROOT_NAME" ]; then printf '%s\n' "$ROOT"; else folder_dir "$1"; fi
+}
+
+cmd_env() {
+  local action=${1:-ls} name=${2:-} dir
+  case $action in
+    ls)
+      systemctl --user list-units 'claude-rc@*' --all --no-legend --plain \
+        | awk '{n=$1; sub(/^claude-rc@/,"",n); sub(/\.service$/,"",n); print n"\t"$4}' ;;
+    add)
+      [ -n "$name" ] || { echo "usage: cc env add <folder>|$ROOT_NAME" >&2; exit 2; }
+      dir=$(env_dir "$name")
+      trust "$dir"
+      systemctl --user enable --now "claude-rc@$name.service"
+      echo "phone environment '$name' ($dir) is on" ;;
+    rm)
+      [ -n "$name" ] || { echo "usage: cc env rm <folder>|$ROOT_NAME" >&2; exit 2; }
+      systemctl --user disable --now "claude-rc@$name.service"
+      echo "phone environment '$name' is off" ;;
+    *) echo "usage: cc env {ls|add <folder>|rm <folder>}" >&2; exit 2 ;;
+  esac
+}
+
+# Started by claude-rc@<name>.service. No pre-created session: the phone starts sessions on demand.
+cmd_rc_run() {
+  local dir
+  dir=$(env_dir "$1")
+  cd "$dir"
+  # Sessions start through cc-claude-wrap: after an update deletes this server's version file,
+  # new sessions start on the current claude instead of failing (running ones are untouched).
+  export CLAUDE_CODE_PROCESS_WRAPPER="$HOME/.local/bin/cc-claude-wrap"
+  exec claude remote-control --name "$1" --spawn same-dir --permission-mode auto --no-create-session-in-dir
+}
+
+# UI work bridge. Web UIs: Tailscale Serve gives a tailnet-only HTTPS address (laptop + phone).
+# Laptop: hf-bridge there pulls ~/.cache/cc/mac-inbox every ~2 s (connections only go laptop -> server).
+# Commands and links on the laptop: ~/.local/bin/mac (a laptop shell, through hf-bridge's SSH connection).
+INBOX="$HOME/.cache/cc/mac-inbox"
+
+cmd_serve() {
+  case ${1:-ls} in
+    ls)  tailscale serve status ;;
+    off) [ -n "${2:-}" ] || { echo "usage: cc serve off <port>" >&2; exit 2; }
+         tailscale serve --https="$2" off ;;
+    *)   [[ $1 =~ ^[0-9]+$ ]] || { echo "usage: cc serve <port> | off <port> | ls" >&2; exit 2; }
+         [ -n "$TS_HOST" ] || { echo "cc serve: set TAILNET_HOST in $CONFIG" >&2; exit 1; }
+         tailscale serve --bg --https="$1" "http://127.0.0.1:$1" >/dev/null
+         echo "https://$TS_HOST:$1/" ;;
+  esac
+}
+
+inbox_put() {
+  mkdir -p "$INBOX"
+  local f
+  f=$(mktemp "$INBOX/.new.XXXXXX")
+  printf '%s\n' "$1" > "$f" && mv "$f" "$INBOX/$(date +%s%N).json"
+}
+
+cmd_mac_sync() {
+  local dir
+  dir=$(git -C "${1:-$PWD}" rev-parse --show-toplevel 2>/dev/null) || { echo "cc mac-sync: not in a git repo" >&2; exit 1; }
+  [[ $dir == "$ROOT"/* ]] || { echo "cc mac-sync: only repos under $ROOT_SETTING" >&2; exit 1; }
+  inbox_put "$(jq -cn --arg s "$dir" '{action: "sync", src: $s}')"
+  echo "syncing $dir to the Mac ($SYNC_SETTING/$(basename "${dir%%/.claude/worktrees/*}"))"
+}
+
+# Hook (every event iTerm's cc-status handles on the Mac): forward the hook JSON to the iTerm tabs
+# attached to this background session, where hf-bridge feeds it to cc-status (tab dot + status bar).
+# No tab attached: "needs you" / "finished" become a Mac notification, but only if the last prompt
+# was sent while a Mac tab was attached (typed on the laptop, not the phone).
+cmd_status_event() {
+  local hook pid key bgid= ev t tabs=() laptop= listed=
+  set +e +o pipefail  # a hook must never fail the session: best effort, always exit 0
+  hook=$(cat)
+  ev=$(jq -r '.hook_event_name // empty' <<<"$hook" 2>/dev/null) || return 0
+  # the background session is the nearest ancestor that `claude agents --json` lists; cached per process
+  mkdir -p "$HOME/.cache/cc/bgpid"
+  while :; do
+    pid=$PPID
+    while [ "${pid:-1}" -gt 1 ]; do
+      key="$pid-$(awk '{print $22}' "/proc/$pid/stat" 2>/dev/null)"
+      if [ -f "$HOME/.cache/cc/bgpid/$key" ]; then bgid=$(cat "$HOME/.cache/cc/bgpid/$key"); break 2; fi
+      pid=$(awk '{print $4}' "/proc/$pid/stat" 2>/dev/null)
+    done
+    if [ -n "$listed" ]; then
+      # not a background session (phone remote-control): remember that for the session process too
+      # (not at SessionStart, in case a new background session isn't listed yet)
+      [ "$ev" != SessionStart ] && for pid in $PPID $(awk '{print $4}' "/proc/$PPID/stat" 2>/dev/null); do
+        echo - > "$HOME/.cache/cc/bgpid/$pid-$(awk '{print $22}' "/proc/$pid/stat" 2>/dev/null)"
+      done
+      break
+    fi
+    listed=1
+    claude agents --json </dev/null 2>/dev/null | jq -r '.[] | select(.kind == "background") | "\(.pid) \(.id)"' \
+      | while read -r p i; do echo "$i" > "$HOME/.cache/cc/bgpid/$p-$(awk '{print $22}' "/proc/$p/stat" 2>/dev/null)"; done
+  done
+  [ -n "$bgid" ] && [ "$bgid" != - ] || return 0  # not a background session: no Mac tab
+  for t in "$TAGS"/*.bgid; do
+    [ -e "$t" ] && [ "$(cat "$t")" = "$bgid" ] && [ ! -e "${t%.bgid}.exit" ] && [ -f "${t%.bgid}.iterm" ] || continue
+    kill -0 "$(cat "${t%.bgid}" 2>/dev/null)" 2>/dev/null && tabs+=("$(cat "${t%.bgid}.iterm")")
+  done
+  mkdir -p "$HOME/.cache/cc/laptop"
+  # a background task finishing arrives as a prompt too: it isn't typed anywhere, so it keeps the flag
+  if [ "$ev" = UserPromptSubmit ] && [[ $(jq -r '.prompt // ""' <<<"$hook") != "<task-notification>"* ]]; then
+    if [ ${#tabs[@]} -gt 0 ]; then echo 1; else echo 0; fi > "$HOME/.cache/cc/laptop/$bgid"
+  fi
+  if [ ${#tabs[@]} -gt 0 ]; then
+    inbox_put "$(jq -cn --argjson h "$hook" '{action: "status", tabs: $ARGS.positional, hook: $h}' --args "${tabs[@]}")"
+    return 0
+  fi
+  [ "$(cat "$HOME/.cache/cc/laptop/$bgid" 2>/dev/null)" = 1 ] || return 0
+  case $ev in
+    PermissionRequest) laptop="needs you" ;;
+    Notification) [[ $(jq -r '.notification_type // ""' <<<"$hook") =~ ^(idle_prompt|permission_prompt)$ ]] || laptop="needs you" ;;
+    Stop) laptop="finished" ;;
+    StopFailure) laptop="stopped with an error" ;;
+  esac
+  [ -n "$laptop" ] || return 0
+  inbox_put "$(jq -cn --arg t "$(basename "$(jq -r '.cwd // ""' <<<"$hook")") $laptop" '{action: "notify", text: $t}')"
+}
+
+# Used by the Mac's hf-bridge: print pending requests (one JSON per line) and remove them.
+# The touch tells `mac` when the laptop was last awake (its "asleep/offline" message).
+cmd_mac_inbox() {
+  local f
+  touch "$HOME/.cache/cc/mac-lastseen"
+  for f in "$INBOX"/*.json; do
+    [ -e "$f" ] || continue
+    cat "$f" && rm -f "$f"
+  done
+}
+
+# Used by the Mac's hf-bridge: which session each iTerm window connected to the server shows right now.
+# One arg per window, "<tty>=<short session id>" ("-" = none: agent view, picker, reconnecting).
+# Read off the status line (statusline-command.sh ends with the id), so ← and the agent view are
+# covered too. cc-lifecycle uses it; when the Mac sleeps nothing arrives and the last report stays.
+cmd_viewing() {
+  local a json='{}' f="$HOME/.cache/cc/viewing.json"
+  for a in "$@"; do
+    [[ $a =~ ^(ttys[0-9]{3,4})=([0-9a-f]{8}|-)$ ]] || { echo "cc viewing: bad argument $a" >&2; exit 2; }
+    json=$(jq -c --arg t "${BASH_REMATCH[1]}" --arg i "${BASH_REMATCH[2]#-}" '.[$t] = $i' <<<"$json")
+  done
+  jq -cn --argjson w "$json" '{t: now, windows: $w}' > "$f.tmp" && mv "$f.tmp" "$f"
+}
+
+# /revive: bring a stopped conversation back as a background session; it shows up in the phone app.
+# Not marked as terminal, so cc-lifecycle applies the phone rule (24 h).
+cmd_revive() {
+  local sid=${1:-} row kind bgid cwd out
+  [ -n "$sid" ] || { cc-sessions revivable; return; }
+  row=$(cc-sessions list </dev/null | awk -F'\t' -v s="$sid" '$2 == s' | head -1)
+  [ -n "$row" ] || { echo "cc revive: no conversation $sid" >&2; exit 1; }
+  IFS=$'\t' read -r kind _ bgid cwd _ <<<"$row"
+  case $kind in
+    run)  echo "already running (background session $bgid)" ;;
+    gone) echo "cc revive: its folder $cwd doesn't exist on $SERVER_NAME" >&2; exit 1 ;;
+    idle) claude respawn "$bgid" </dev/null && echo "revived background session $bgid in $cwd" ;;
+    old)
+      trust "$cwd"
+      out=$(cd "$cwd" && claude --bg --resume "$sid" </dev/null 2>&1)
+      bgid=$(grep -oE 'claude attach [0-9a-f]+' <<<"$out" | awk '{print $3}')
+      [ -n "$bgid" ] || { printf '%s\n' "$out" >&2; exit 1; }
+      echo "revived as background session $bgid in $cwd" ;;
+  esac
+}
+
+# /end: stop the session this is called from (its Bash tool runs us). Background sessions via
+# `claude stop`, phone (remote-control) sessions with SIGTERM. Delayed so Claude can still answer.
+cmd_end_self() {
+  # the session is the nearest ancestor whose pid `claude agents --json` lists (process names are
+  # unreliable: a fresh background session runs in a claimed spare called `claude bg-spare …`)
+  local pid=$$ sessions bgid
+  sessions=$(claude agents --json </dev/null)
+  while pid=$(ps -o ppid= -p "$pid" | tr -d ' ') && [ "${pid:-1}" -gt 1 ]; do
+    jq -e --argjson p "$pid" 'any(.[]; .pid == $p)' <<<"$sessions" >/dev/null && break
+  done
+  [ "${pid:-1}" -gt 1 ] || { echo "cc end-self: no Claude session process found" >&2; exit 1; }
+  bgid=$(jq -r --argjson p "$pid" '.[] | select(.pid == $p and .kind == "background") | .id' <<<"$sessions")
+  if [ -n "$bgid" ]; then
+    # stop + rm: the session really ends (○ in cc resume, gone from claude agents); the conversation
+    # stays resumable. rm refuses by itself if a worktree still holds unsaved or unpushed work.
+    setsid bash -c "sleep 3; claude stop $bgid; claude rm $bgid" </dev/null >/dev/null 2>&1 &
+  else
+    # SIGINT ends a phone session cleanly ("Session completed", gone from the app like its End button);
+    # SIGTERM counts as a crash and leaves a dead entry in the app
+    setsid bash -c "sleep 3; kill -INT $pid" </dev/null >/dev/null 2>&1 &
+  fi
+  echo "session (pid $pid${bgid:+, $bgid}) stops in 3 seconds; the conversation is kept"
+}
+
+cmd_reap_tag() {
+  local f="$TAGS/$1" pid
+  [ -f "$f" ] || return 0
+  pid=$(cat "$f"); rm -f "$f"
+  # record when the window of an attached session closed (cc-lifecycle counts from here)
+  local id
+  id=$(cat "$f.bgid" 2>/dev/null) || id=""
+  if [[ $id =~ ^[0-9a-f]+$ ]]; then
+    mkdir -p "$HOME/.cache/cc/closed" && date +%s > "$HOME/.cache/cc/closed/$id"
+  fi
+  rm -f "$f.bgid" "$f.exit" "$f.iterm"
+  pkill -TERM -P "$pid" 2>/dev/null || true
+  kill -TERM "$pid" 2>/dev/null || true
+}
+
+cmd_reap_idle() {
+  local pid tty now idle
+  now=$(date +%s)
+  for pid in $(pgrep -u "$USER" -f "claude (attach|agents)" || true); do
+    tty=$(readlink "/proc/$pid/fd/0" 2>/dev/null) || continue
+    [[ $tty == /dev/pts/* ]] || continue
+    tr '\0' '\n' < "/proc/$pid/environ" 2>/dev/null | grep -qx CC_HOLDER=1 && continue  # cc-lifecycle's invisible window
+    idle=$(( now - $(stat -c %X "$tty") ))
+    # an open window must never stop its session; only true orphans (Mac gone) are ended, after 7 days
+    if (( idle > 604800 )); then kill -TERM "$pid" 2>/dev/null || true; fi
+  done
+  find "$TAGS" -type f -mtime +8 -delete 2>/dev/null || true
+  # saved rows of resume pickers whose window died without its EXIT trap
+  find "$HOME/.cache/cc" -maxdepth 1 -type d -name 'pick.*' -mmin +1440 -exec rm -rf {} + 2>/dev/null || true
+  find "$HOME/.cache/cc/bgpid" "$HOME/.cache/cc/laptop" -type f -mtime +30 -delete 2>/dev/null || true
+}
+
+# The settings in effect on this machine (defaults filled in, ~ expanded where the server uses the path).
+# `cc config <KEY>` prints one value (cc-login-tunnel reads SERVER_SSH_HOST this way).
+cmd_config() {
+  local -A eff=([SERVER_NAME]=$SERVER_NAME [SERVER_SSH_HOST]=$SERVER_SSH_HOST [TAILNET_HOST]=$TS_HOST
+    [PROJECTS_DIR]=$ROOT [LAPTOP_SYNC_DIR]=$SYNC_SETTING [LAPTOP_HOME]=$LAPTOP_HOME)
+  local k
+  if [ -n "${1:-}" ]; then
+    [ -n "${eff[$1]+set}" ] || { echo "cc config: $1 isn't a server setting" >&2; exit 2; }
+    printf '%s\n' "${eff[$1]}"; return
+  fi
+  if [ -r "$CONFIG" ]; then echo "# $CONFIG"; else echo "# $CONFIG (missing: defaults only)"; fi
+  for k in SERVER_NAME SERVER_SSH_HOST TAILNET_HOST PROJECTS_DIR LAPTOP_SYNC_DIR LAPTOP_HOME; do
+    printf '%s=%s\n' "$k" "${eff[$k]}"
+  done
+}
+
+case "${1:-pick}" in
+  new)       shift; cmd_new "${1:-}" ;;
+  pick)      cmd_pick ;;
+  resume)    shift; cmd_resume "${1:-}" ;;
+  agents)    cmd_agents ;;
+  trust)     shift; trust "$1" ;;
+  reap-tag)  shift; cmd_reap_tag "$1" ;;
+  tag-status) shift; cmd_tag_status "$1" ;;
+  reattach)  shift; cmd_reattach "$1" ;;
+  reap-idle) cmd_reap_idle ;;
+  lifecycle) cmd_reap_idle; timeout 120 "$HOME/.local/bin/cc-sessions" refresh || true; exec "$HOME/.local/bin/cc-lifecycle" ;;
+  viewing)   shift; cmd_viewing "$@" ;;
+  stop-row)  shift; cmd_stop_row "$1" "$2" ;;
+  open)      shift; cmd_open "$@" ;;
+  continue)  shift; cmd_continue "$@" ;;
+  start)     shift; cmd_start "$@" ;;
+  run)       shift; cmd_run "$@" ;;
+  env)       shift; cmd_env "$@" ;;
+  rc-run)    shift; cmd_rc_run "$1" ;;
+  end-self)  cmd_end_self ;;
+  revive)    shift; cmd_revive "${1:-}" ;;
+  serve)     shift; cmd_serve "$@" ;;
+  mac-sync)  shift; cmd_mac_sync "${1:-}" ;;
+  mac-inbox) cmd_mac_inbox ;;
+  status-event) cmd_status_event; exit 0 ;;
+  config)    shift; cmd_config "${1:-}" ;;
+  *)         echo "usage: cc {pick|new [folder]|resume [folder]|agents|env {ls|add|rm} [folder]|trust <dir>|reap-tag <tag>|reap-idle|lifecycle}" >&2; exit 2 ;;
+esac

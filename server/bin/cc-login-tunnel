@@ -1,0 +1,25 @@
+#!/bin/sh
+# cc-login-tunnel <port>: forward the laptop's localhost:<port> to the same port on the server, so a
+# login page opened on the laptop can reach its redirect_uri=http://localhost:<port>/callback listener
+# here. Started by cc-browser. Runs as a `mac --bg` job; ends when the listener goes away (login done
+# or cancelled) or after 10 minutes. Binds 127.0.0.1 only on both sides.
+# cc-login-tunnel --wait <port>: runs on the server as the tunnel's remote command.
+if [ "$1" = --wait ]; then
+  port=$2 n=0
+  case $port in ''|*[!0-9]*) exit 2 ;; esac
+  sleep 5   # the listener may start just after the URL is handed over
+  while [ "$n" -lt 300 ] && ss -Hltn "sport = :$port" | grep -q .; do
+    sleep 2; n=$((n + 1))
+  done
+  sleep 5   # let the browser finish reading the callback's reply
+  exit 0
+fi
+port=$1
+case $port in
+  ''|*[!0-9]*) echo "usage: cc-login-tunnel <port>" >&2; exit 2 ;;
+esac
+# the name the laptop uses for this server (SERVER_SSH_HOST in the config)
+host=$(cc config SERVER_SSH_HOST) && [ -n "$host" ] || exit 1
+exec mac --bg "exec ssh -o BatchMode=yes -o ConnectTimeout=10 -o ControlPath=none -o ControlMaster=no \
+-o ExitOnForwardFailure=yes -o ServerAliveInterval=15 -L 127.0.0.1:$port:127.0.0.1:$port $host \
+$HOME/.local/bin/cc-login-tunnel --wait $port"

@@ -1,0 +1,587 @@
+#!/usr/bin/env python3
+"""cc-sessions - data for the `cc resume` picker.
+  cc-sessions list [folder] [query]    tab-separated rows for fzf: kind, session id, bg id, cwd, transcript, warn,
+                                       display; with a query only matches (title first, then text)
+  cc-sessions search [folder] [query]  the same from this picker's saved rows ($CC_PICK), for every keystroke
+  cc-sessions preview <transcript> [query]  the whole conversation wrapped to the pane, matches highlighted
+  cc-sessions view <transcript> [query]     the same full screen in less (ctrl-o in the picker)
+  cc-sessions refresh         search index + claude.ai titles (every 5 min from `cc lifecycle`)
+  cc-sessions revivable       stopped conversations for /revive, JSON lines, newest first
+  cc-sessions folders         project folders (PROJECTS_DIR) for the new-session picker, most used first
+  cc-sessions seed            one-time: fill ~/.cache/cc/usage.jsonl from existing conversations
+kind: run (live process), idle (background session whose process was stopped), old (transcript only), gone (cwd missing)
+"""
+import functools, json, os, re, subprocess, sys, tempfile, textwrap, time, urllib.parse, urllib.request, uuid
+from datetime import datetime
+from pathlib import Path
+
+
+
+def read_config():
+    """KEY=value lines of ~/.config/claude-code-remote-terminal/config or $CLAUDE_CODE_REMOTE_TERMINAL_CONFIG (see config.example).
+    The same small parser is in every Python script of claude-code-remote-terminal."""
+    path = os.environ.get("CLAUDE_CODE_REMOTE_TERMINAL_CONFIG") or os.path.expanduser("~/.config/claude-code-remote-terminal/config")
+    cfg = {}
+    try:
+        with open(path, encoding="utf-8") as f:
+            for line in f:
+                m = re.match(r"\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=(.*?)\s*$", line)
+                if m:
+                    key, val = m.groups()
+                    if len(val) >= 2 and val[0] == val[-1] and val[0] in "'\"":
+                        val = val[1:-1]
+                    cfg[key] = val
+    except OSError:
+        pass
+    return cfg
+
+
+def home_path(value, home):
+    """A setting's path: a leading ~ is the given home folder."""
+    return str(home) + value[1:] if value == "~" or value.startswith("~/") else value
+
+
+HOME = Path.home()
+CONFIG = read_config()
+ROOT = Path(home_path(CONFIG.get("PROJECTS_DIR") or "~/projects", HOME))
+PROJECTS = HOME / ".claude" / "projects"
+CACHE = HOME / ".cache" / "cc"
+TAIL = 256 * 1024
+RECENT = 120  # seconds: a transcript written this recently but not running here is probably open on the laptop
+
+DIM, BOLD, RESET = "\033[2m", "\033[1m", "\033[0m"
+GREEN, YELLOW, RED = "\033[32m", "\033[33m", "\033[31m"
+MARK, UNMARK = "\033[7m", "\033[27m"
+
+
+def records(path, head=False):
+    """Yield JSON records from the start (head) or the last TAIL bytes of a transcript."""
+    with open(path, "rb") as f:
+        if head:
+            data = f.read(TAIL)
+        else:
+            size = f.seek(0, 2)
+            f.seek(max(0, size - TAIL))
+            data = f.read()
+    lines = data.split(b"\n")
+    if not head and len(data) == TAIL:
+        lines = lines[1:]  # first line is cut
+    for line in lines:
+        try:
+            yield json.loads(line)
+        except ValueError:
+            continue
+
+
+def text_of(msg):
+    content = (msg or {}).get("content")
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return " ".join(c.get("text", "") for c in content if isinstance(c, dict) and c.get("type") == "text")
+    return ""
+
+
+def is_prompt(rec):
+    if rec.get("type") != "user" or rec.get("isMeta") or rec.get("isSidechain"):
+        return False
+    t = text_of(rec.get("message")).strip()
+    return bool(t) and not t.startswith("<")
+
+
+def write_atomic(path, text):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".tmp-")
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(text)
+    os.replace(tmp, path)
+
+
+TITLES = CACHE / "titles.json"  # {"t": last refresh, "titles": {local session id: title on claude.ai}}
+SESSIONS_API = "https://api.anthropic.com/v1/code/sessions"
+PHONE_NS = uuid.UUID("3ab19d7e-9f35-45c2-926e-75e271cc60b3")  # from the claude binary (2.1.314)
+
+
+@functools.cache
+def phone_titles():
+    try:
+        return json.loads(TITLES.read_text()).get("titles", {})
+    except (OSError, ValueError):
+        return {}
+
+
+def refresh_titles():
+    """A phone session's title exists only on claude.ai (its transcript here has none). Read it from the
+    internal session list Claude itself uses, with Claude's own login, read-only. The local id of a phone
+    session is uuid5(PHONE_NS, its session URL). Any failure keeps the titles from the last refresh."""
+    try:
+        oauth = json.loads((HOME / ".claude" / ".credentials.json").read_text())["claudeAiOauth"]
+    except (OSError, ValueError, KeyError):
+        return "no Claude login in ~/.claude/.credentials.json"
+    if oauth.get("expiresAt", 0) / 1000 < time.time() + 60:
+        return None  # expired: Claude refreshes it while a session runs; refreshing here could log Claude out
+    headers = {"Authorization": f"Bearer {oauth['accessToken']}", "Content-Type": "application/json",
+               "anthropic-version": "2023-06-01", "anthropic-beta": "ccr-byoc-2025-07-29"}
+    titles, cursor = phone_titles(), None
+    for _ in range(50):
+        url = SESSIONS_API + "?limit=100" + (f"&cursor={urllib.parse.quote(cursor)}" if cursor else "")
+        try:
+            page = json.load(urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=15))
+        except (OSError, ValueError) as e:
+            return f"claude.ai session list failed: {e}"
+        for s in page.get("data") or []:
+            title = (s.get("title") or "").strip()
+            # placeholders, not names (the same ones Claude's own list skips, plus the untitled default)
+            if not s.get("id") or not title or title in ("New session", "__warming__") \
+                    or "__CBU_POOLED__" in title or title.startswith("ditto:"):
+                continue
+            titles[str(uuid.uuid5(PHONE_NS, f"{SESSIONS_API}/{s['id']}"))] = title
+        cursor = page.get("next_cursor")
+        if not cursor:
+            break
+    write_atomic(TITLES, json.dumps({"t": time.time(), "titles": titles}))
+    return None
+
+
+# Search index: per conversation one file with a JSON line (how far the transcript was read) and then the
+# conversation as the preview shows it: your prompts and Claude's text replies, no tool calls or subagents.
+INDEX = CACHE / "search"
+ROLE = {"U": f"{YELLOW}{BOLD}you{RESET}", "C": f"{GREEN}{BOLD}claude{RESET}"}  # "\0U" / "\0C" lines: never typed
+HEADER = 3  # preview lines before the conversation: title, folder, blank (cc pins the first 2)
+
+
+def message(rec):
+    """("U", text) for a prompt you sent, ("C", text) for Claude's text reply, None for anything else."""
+    if rec.get("isCompactSummary") or rec.get("isVisibleInTranscriptOnly"):
+        return None
+    if is_prompt(rec):
+        return "U", text_of(rec["message"]).strip()
+    if rec.get("type") == "assistant" and not rec.get("isSidechain"):
+        t = text_of(rec.get("message")).strip()
+        return ("C", t) if t else None
+    return None
+
+
+def index(path, body=True):
+    """Bring a transcript's index up to date (reads only what was appended since) and return (meta, body).
+    meta: ino/off = transcript inode and bytes read, role = last role, lines = body lines.
+    body=False skips reading an up-to-date body."""
+    f = INDEX / path.parent.name / (path.stem + ".txt")
+    st = path.stat()
+    meta, text = {}, ""
+    try:
+        with open(f, encoding="utf-8") as fh:
+            meta = json.loads(fh.readline())
+            fresh = meta.get("ino") == st.st_ino and meta.get("off", 0) == st.st_size
+            if fresh and not body:
+                return meta, None
+            text = fh.read()
+    except (OSError, ValueError):
+        meta = {}
+    if meta.get("ino") != st.st_ino or meta.get("off", 0) > st.st_size:
+        meta, text = {}, ""  # new, or replaced (a file sync tool writes a new file): read it all again
+    off = meta.get("off", 0)
+    if off == st.st_size:
+        return meta, text
+    with open(path, "rb") as fh:
+        fh.seek(off)
+        data = fh.read(st.st_size - off)
+    end = data.rfind(b"\n") + 1  # whole lines only: a line still being written waits for the next call
+    if not end:
+        return meta, text
+    base, role, out = meta.get("lines", 0), meta.get("role"), []
+    for line in data[:end].split(b"\n"):
+        if b'"type":"user"' not in line and b'"type":"assistant"' not in line:
+            continue
+        try:
+            m = message(json.loads(line))
+        except ValueError:
+            continue
+        if not m:
+            continue
+        r, t = m
+        if r != role:
+            out.append("\0" + r)
+            role = r
+        out.extend(t.replace("\0", "").split("\n") + [""])
+    meta = {"ino": st.st_ino, "off": off + end, "role": role, "lines": base + len(out)}
+    text += "".join(l + "\n" for l in out)
+    write_atomic(f, json.dumps(meta) + "\n" + text)
+    return meta, text
+
+
+def words_of(query):
+    return query.lower().split()
+
+
+def first_match(lines, words):
+    """Index of the first line that has all words, else of the first line with any; None if none has."""
+    low = [l.lower() for l in lines]
+    for want in (all, any):
+        for i, l in enumerate(low):
+            if want(w in l for w in words):
+                return i
+    return None
+
+
+def wrap(line, width):
+    """Word-wrap one line to the pane width (fzf's own wrap breaks its scrolling: it counts unwrapped lines).
+    Continuation lines hang under a list item's text."""
+    if len(line) <= width:
+        return [line]
+    lead = re.match(r"\s*(?:[-*+] |\d+[.)] )?", line).group(0)
+    hang = " " * len(lead) if len(lead) <= width // 2 else ""
+    return textwrap.wrap(line, width, subsequent_indent=hang, break_on_hyphens=False) or [""]
+
+
+def transcript_info(path):
+    """Starting cwd, last cwd, title, last prompt and time of the last message (file mtimes can be reset by file sync).
+    The starting cwd is where the conversation belongs; later records follow Claude's own `cd`s into subfolders.
+    Title: a name given with /rename or by /branch (custom-title) wins over the automatic ai-title, like /resume."""
+    cwd = lastcwd = title = custom = prompt = None
+    last, branch = 0.0, False
+    for rec in records(path, head=True):
+        cwd = cwd or rec.get("cwd")
+        branch = branch or bool(rec.get("forkedFrom"))  # /branch copies carry the original's id
+        if prompt is None and is_prompt(rec):
+            prompt = text_of(rec["message"])
+        if rec.get("type") == "custom-title":
+            custom = rec.get("customTitle") or custom
+    for rec in records(path):
+        t = rec.get("type")
+        if t == "custom-title":
+            custom = rec.get("customTitle") or custom
+        elif t == "ai-title":
+            title = rec.get("aiTitle") or title
+        elif t == "last-prompt":
+            prompt = rec.get("lastPrompt") or prompt
+        lastcwd = rec.get("cwd") or lastcwd
+        ts = rec.get("timestamp")
+        if isinstance(ts, str):
+            try:
+                last = max(last, datetime.fromisoformat(ts.replace("Z", "+00:00")).timestamp())
+            except ValueError:
+                pass
+    if custom and cwd and custom.strip() in (Path(cwd).name, ROOT.name):
+        custom = None  # an early cc passed `--name <folder>`: not a real name, keep the ai-title
+    # a phone session has no title here, only on claude.ai (cc-sessions refresh)
+    title = custom or title or phone_titles().get(Path(path).stem)
+    if branch:
+        name = (title or prompt or "").removesuffix(" (Branch)")
+        title = "⑂ " + name
+    return cwd, lastcwd or cwd, title, prompt, last
+
+
+def agents():
+    try:
+        out = subprocess.run(["claude", "agents", "--json", "--all"], capture_output=True, text=True, timeout=20).stdout
+        return {a["sessionId"]: a for a in json.loads(out or "[]") if a.get("sessionId")}
+    except Exception:
+        return {}
+
+
+def folder_label(cwd):
+    p = Path(cwd)
+    if p == ROOT:
+        return ROOT.name
+    try:
+        return str(p.relative_to(ROOT))
+    except ValueError:
+        return str(p).replace(str(HOME), "~", 1)
+
+
+def subfolder(cwd, lastcwd):
+    """Where the session ended up, relative to its starting folder ("" if it stayed). Worktrees show as ⎇ name."""
+    try:
+        rel = str(Path(lastcwd).relative_to(cwd))
+    except ValueError:
+        return folder_label(lastcwd)
+    if rel == ".":
+        return ""
+    prefix = Path(cwd).name + "-"  # app/app-web → web
+    if rel.startswith(prefix):
+        rel = rel[len(prefix):]
+    rel = rel.replace(".claude/worktrees/", "⎇ ")
+    return "› " + rel.replace("/⎇", " ⎇")
+
+
+def age(ts):
+    s = max(0, time.time() - ts)
+    for unit, n in (("d", 86400), ("h", 3600), ("m", 60)):
+        if s >= n:
+            return f"{int(s // n)}{unit}"
+    return "now"
+
+
+def clean(s, width):
+    s = " ".join((s or "").split())
+    return s if len(s) <= width else s[: width - 1] + "…"
+
+
+USAGE = HOME / ".cache" / "cc" / "usage.jsonl"  # one line per new session: {"t", "folder", "via"}
+HALF_LIFE = 2 * 86400  # a session's weight halves every 2 days
+
+
+def top_folder(cwd):
+    """First folder under the projects root ("" for the root itself or anything outside it)."""
+    try:
+        rel = Path(cwd).relative_to(ROOT)
+    except ValueError:
+        return ""
+    return rel.parts[0] if rel.parts else ""
+
+
+def cmd_folders():
+    """Folders in the projects root for the new-session picker, most used first (decayed count of new sessions)."""
+    now, score = time.time(), {}
+    try:
+        for line in USAGE.read_text().splitlines():
+            try:
+                e = json.loads(line)
+                score[e["folder"]] = score.get(e["folder"], 0) + 0.5 ** ((now - e["t"]) / HALF_LIFE)
+            except (ValueError, KeyError, TypeError):
+                continue
+    except OSError:
+        pass
+    names = [p.name for p in ROOT.iterdir() if p.is_dir() and not p.name.startswith(".")]
+    for name in sorted(names, key=lambda n: (-score.get(n, 0), n.lower())):
+        print(name)
+
+
+def cmd_seed():
+    """One-time: rebuild usage from existing conversations (start time + starting folder)."""
+    events = []
+    for path in PROJECTS.glob("*/*.jsonl"):
+        cwd = start = None
+        for rec in records(path, head=True):
+            cwd = cwd or rec.get("cwd")
+            if start is None and isinstance(rec.get("timestamp"), str):
+                try:
+                    start = datetime.fromisoformat(rec["timestamp"].replace("Z", "+00:00")).timestamp()
+                except ValueError:
+                    pass
+            if cwd and start:
+                break
+        folder = top_folder(cwd) if cwd else ""
+        if folder and start:
+            events.append({"t": start, "folder": folder, "via": "history", "sid": path.stem})
+    events.sort(key=lambda e: e["t"])
+    USAGE.parent.mkdir(parents=True, exist_ok=True)
+    with open(USAGE, "a") as f:
+        for e in events:
+            f.write(json.dumps(e) + "\n")
+    print(f"seeded {len(events)} sessions")
+
+
+def cmd_revivable(limit=15):
+    """Stopped conversations for /revive, newest first, one JSON object per line."""
+    n = 0
+    for row in collect(""):
+        kind, sid, bgid, cwd, path, warn, mtime, title, a, sub = row
+        if kind not in ("idle", "old"):
+            continue
+        print(json.dumps({"sessionId": sid, "kind": kind, "bgid": bgid, "cwd": cwd, "folder": folder_label(cwd),
+                          "ended_in": sub, "title": clean(title, 70), "age": age(mtime),
+                          "open_elsewhere": bool(warn)}))
+        n += 1
+        if n >= limit:
+            break
+
+
+def transcripts():
+    # Syncthing's *.sync-conflict-* copies (when ~/.claude/projects is synced and two machines wrote at once) are
+    # stale duplicates, not conversations
+    return [p for p in PROJECTS.glob("*/*.jsonl") if ".sync-conflict-" not in p.stem]
+
+
+def collect(folder):
+    """All conversations (optionally only those started in <projects root>/<folder>), running first, then newest."""
+    live = agents()
+    want = (ROOT / folder) if folder else None
+    rows = []
+    for path in transcripts():
+        sid = path.stem
+        try:
+            cwd, lastcwd, title, prompt, mtime = transcript_info(path)
+            mtime = mtime or path.stat().st_mtime
+        except OSError:
+            continue
+        if not cwd or not (title or prompt):
+            continue
+        if want and Path(cwd) != want:
+            continue
+        a = live.get(sid)
+        if a and "status" in a:
+            kind = "run"
+        elif a:
+            kind = "idle"
+        elif not Path(cwd).is_dir():
+            kind = "gone"
+        else:
+            kind = "old"
+        warn = "warn" if kind in ("idle", "old") and time.time() - mtime < RECENT else ""
+        rows.append((kind, sid, (a or {}).get("id", ""), cwd, str(path), warn, mtime, title or prompt, a, subfolder(cwd, lastcwd)))
+    order = {"run": 0, "idle": 1, "old": 1, "gone": 2}
+    rows.sort(key=lambda r: (order[r[0]], -r[6]))
+    return rows
+
+
+def picker_rows(folder, saved):
+    """collect(), saved for this picker ($CC_PICK, made by `cc resume`) so each keystroke needn't redo it."""
+    pick = os.environ.get("CC_PICK")
+    f = Path(pick) / f"rows-{folder.replace('/', '%')}.json" if pick else None
+    if saved and f:
+        try:
+            return json.loads(f.read_text())
+        except (OSError, ValueError):
+            pass
+    rows = collect(folder)
+    if f and f.parent.is_dir():
+        write_atomic(f, json.dumps(rows))
+    return rows
+
+
+def matches(rows, query):
+    """Without a query: all rows. With one: rows whose title (with folder and subfolder) has every word, then
+    rows whose conversation has the rest; each group in the collect() order (running first, then newest)."""
+    words = words_of(query)
+    if not words:
+        return rows
+    groups = ([], [])
+    for row in rows:
+        kind, sid, bgid, cwd, path, warn, mtime, title, a, sub = row
+        label = f"{title} {folder_label(cwd)} {sub}".lower()
+        rest = [w for w in words if w not in label]
+        if rest:
+            try:
+                text = index(Path(path))[1].lower()
+            except OSError:
+                continue
+            if not all(w in text for w in rest):
+                continue
+        groups[1 if rest else 0].append(row)
+    return groups[0] + groups[1]
+
+
+def cmd_list(folder, query, saved=False):
+    for kind, sid, bgid, cwd, path, warn, mtime, title, a, sub in matches(picker_rows(folder, saved), query):
+        if kind == "run":
+            state = {"blocked": "needs input", "done": "ready"}.get(a.get("state"), a.get("state") or a.get("status") or "")
+            mark, color = "●", GREEN
+        elif kind == "idle":
+            state, mark, color = "paused", "◐", YELLOW
+        elif kind == "old":
+            state, mark, color = "stopped", "○", ""
+        else:
+            state, mark, color = "folder not on server", " ", DIM
+        if warn:
+            state, color = "⚠ open elsewhere?", RED
+        where = f"{clean(folder_label(cwd), 14):<14} {DIM}{clean(sub, 20):<20}{RESET}{color}"
+        row = f"{color}{mark} {where}  {clean(title, 50):<50}  {state:<12} {age(mtime):>4}{RESET}"
+        if kind == "gone":
+            row = f"{DIM}{mark} {where}{DIM}  {clean(title, 50):<50}  {state}  {age(mtime):>4}{RESET}"
+        # "-" for empty fields: bash `read` with IFS=tab merges consecutive tabs and shifts the fields
+        print("\t".join((kind, sid, bgid or "-", cwd, path, warn or "-", row)))
+
+
+def render(path, width=None):
+    """The whole conversation as plain lines (role lines stay "\0U"/"\0C"), wrapped to width if given."""
+    cwd, lastcwd, title, prompt, _ = transcript_info(path)
+    where = cwd + (f"  →  ended in {lastcwd}" if lastcwd != cwd else "")
+    out = [clean(title or "(no title)", width or 200), clean(where, width or 200), ""]
+    text = index(Path(path))[1]
+    for line in text.split("\n")[:-1]:
+        out.extend([line] if line.startswith("\0") or not width else wrap(line, width))
+    return out
+
+
+def styled(lines, words):
+    """ANSI for the preview: bold title, dim folder, coloured role lines, matches highlighted."""
+    hl = re.compile("|".join(re.escape(w) for w in sorted(words, key=len, reverse=True)), re.I) if words else None
+    out = [f"{BOLD}{lines[0]}{RESET}", f"{DIM}{lines[1]}{RESET}"]
+    for line in lines[2:]:
+        if line.startswith("\0"):
+            out.append(ROLE.get(line[1:], ""))
+        else:
+            out.append(hl.sub(lambda m: MARK + m.group(0) + UNMARK, line) if hl else line)
+    return out
+
+
+def cmd_preview(path, query):
+    """fzf shows this with `follow` (the end at the bottom). Without a query: the whole conversation, so the pane
+    ends with its last message. With one: everything up to the first match, which then sits mid-pane."""
+    if not path:
+        return
+    width = int(os.environ.get("FZF_PREVIEW_COLUMNS") or 80)
+    height = int(os.environ.get("FZF_PREVIEW_LINES") or 40)
+    lines, words = render(path, width), words_of(query)
+    if len(lines) == HEADER:
+        lines.append("(no messages yet)")
+    hit = first_match(lines[HEADER:], words) if words else None
+    more = 0
+    if hit is not None:
+        cut = HEADER + hit + max(1, (height - 2) // 2)
+        more = max(0, len(lines) - cut)
+        lines = lines[:cut]
+    out = styled(lines, words)
+    if more:
+        out.append(f"{DIM}… {more} more lines · ctrl-o shows the whole conversation{RESET}")
+    print("\n".join(out))
+
+
+def cmd_view(path, query):
+    """Full screen in less: at the first match (n = next) or at the end; q goes back to the picker."""
+    if not path:
+        return
+    words = words_of(query)
+    lines = render(path)
+    hit = first_match(lines[HEADER:], words) if words else None
+    lines = styled(lines, [])  # less highlights the matches itself
+    args = ["less", "-R", "-I", "-j4"]  # no Esc to quit: arrow keys start with Esc and would quit too
+    if hit is not None:
+        args += ["-p", "|".join(re.escape(w) for w in words)]
+    else:
+        args.append("+G")
+    # the picker runs fzf in $(...): this command's stdout is that capture, so less needs the terminal itself
+    with open("/dev/tty", "w") as tty:
+        subprocess.run(args, input="\n".join(lines) + "\n", text=True, stdout=tty)
+
+
+def cmd_refresh():
+    """For the 5-minute timer: index every conversation (so the picker only reads what's new), drop the index
+    of transcripts that are gone, then the claude.ai titles."""
+    keep = set()
+    for path in transcripts():
+        try:
+            index(path, body=False)
+            keep.add(INDEX / path.parent.name / (path.stem + ".txt"))
+        except OSError:
+            continue
+    for f in INDEX.glob("*/*.txt"):
+        if f not in keep:
+            f.unlink(missing_ok=True)
+    err = refresh_titles()
+    if err:
+        sys.exit(f"cc-sessions refresh: {err}")
+
+
+if __name__ == "__main__":
+    cmd = sys.argv[1] if len(sys.argv) > 1 else "list"
+    arg = sys.argv[2] if len(sys.argv) > 2 else ""
+    query = " ".join(sys.argv[3:])
+    if cmd in ("list", "search"):
+        cmd_list(arg, query, saved=cmd == "search")
+    elif cmd == "preview":
+        cmd_preview(arg, query)
+    elif cmd == "view":
+        cmd_view(arg, query)
+    elif cmd == "refresh":
+        cmd_refresh()
+    elif cmd == "revivable":
+        cmd_revivable()
+    elif cmd == "folders":
+        cmd_folders()
+    elif cmd == "seed":
+        cmd_seed()
+    else:
+        sys.exit(__doc__)
