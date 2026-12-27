@@ -114,9 +114,20 @@ attach_session() {
   # Tab title = the session name: Claude sends its own title only when the session changes state, not on
   # attach, so an idle session would leave the tab untitled ("mosh-client"). Claude's later titles replace it.
   if [ "$id" != agents ]; then
-    local name
-    name=$(claude agents --json --all </dev/null 2>/dev/null | jq -r --arg i "$id" \
-      'first(.[] | select(.id == $i) | .name // empty)' 2>/dev/null) || name=""
+    local name row cwd
+    row=$(claude agents --json --all </dev/null 2>/dev/null | jq -c --arg i "$id" \
+      'first(.[] | select(.id == $i))' 2>/dev/null) || row=""
+    name=$(jq -r '.name // empty' <<<"$row" 2>/dev/null) || name=""
+    cwd=$(jq -r '.cwd // empty' <<<"$row" 2>/dev/null) || cwd=""
+    # Claude can't wake a session whose folder is gone. Mark the window as done first, or the Mac wrapper
+    # takes the failure for a cut connection and reattaches forever.
+    if [ -n "$cwd" ] && [ ! -d "$cwd" ]; then
+      [ -z "${CC_TAG:-}" ] || touch "$TAGS/$CC_TAG.exit"
+      printf "\ncc: can't open \"%s\": its folder %s no longer exists on %s.\n" "${name:-$id}" "$cwd" "$SERVER_NAME"
+      printf 'Restore or recreate the folder, then open the session again. The conversation is still saved.\n'
+      read -rp "Enter to close " _ || true
+      exit 0
+    fi
     [ -z "$name" ] || printf '\033]0;%s\007' "$name"
   fi
   if [ "$id" = agents ]; then claude agents || rc=$?; else claude attach "$id" || rc=$?; fi
