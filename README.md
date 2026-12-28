@@ -79,6 +79,7 @@ server/systemd/         claude-rc@.service (phone environment), cc-reap-idle.ser
 server/claude/skills/   /end and /revive skills for Claude Code
 server/install.sh
 mac/bin/hf-bridge       launchd agent: inbox polling, sync, iTerm status, `mac` tunnel
+mac/rich-tabs           three-line iTerm tabs: on, off, status
 mac/bin/hf-mac-server   runs `mac` commands on the laptop (started by hf-bridge)
 mac/zsh/claude-remote.zsh   the `claude` wrapper
 mac/launchd/hf-bridge.plist.in  launchd agent template (filled in by mac/install.sh)
@@ -168,12 +169,25 @@ file (they don't `source` it). `cc config` on the server prints the values in ef
 | `ITERM_APP` | laptop | iTerm2 app bundle (for its `it2` and `cc-status` helpers) | `/Applications/iTerm.app` |
 | `ITERM_TAB_PROFILE` | laptop | iTerm2 profile for a tab while it shows a server session | empty: unchanged |
 | `ITERM_USER_VAR` | laptop | iTerm2 user variable with the connection state (for a status bar component); hf-bridge also finds server windows by it | `ccremote` |
+| `RICH_TABS` | laptop | Send each tab its session's folder, status and activity for rich tabs (`mac/rich-tabs on`); `no` turns it off | `yes` |
 | `LAPTOP_PYTHON` | laptop | Python that runs hf-bridge and hf-mac-server | `/usr/bin/python3` |
 | `RSYNC` | laptop | rsync 3 binary for `cc mac-sync` | `/opt/homebrew/bin/rsync` |
 | `LAUNCHD_LABEL` | laptop | Label (and plist name) of the hf-bridge agent | `com.example.hf-bridge` |
 
 The wrapper reads the file when `~/.zshrc` sources it, so open a new terminal after a change;
 restart hf-bridge for its settings.
+
+Optional three-line tabs (session name / folder and status / what it is doing or asking), iTerm2 3.7.10+
+with its Python API enabled:
+
+```
+mac/rich-tabs on              # tab list on the left, 220 points wide
+mac/rich-tabs on --bar top    # keep the tab bar on top
+mac/rich-tabs off             # your previous tab settings again
+```
+
+They apply to windows opened with the default profile; the tab bar position applies to all windows.
+`RICH_TABS=no` in the config stops the updates.
 
 An optional tab icon for server sessions: save this as
 `~/Library/Application Support/iTerm2/DynamicProfiles/claude-remote.json` and set

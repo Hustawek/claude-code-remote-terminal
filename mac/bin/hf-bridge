@@ -10,6 +10,8 @@ laptop -> server; nothing listens on the network.
         automatic: whatever the server sends is mirrored, so a dev server there builds and runs that code.
   status: a hook event of a server session -> iTerm's cc-status for the tab(s) showing it (tab dot,
           status bar), exactly as for a local session
+  tabinfo: folder, status and activity line of the session in each tab -> iTerm variables user.cc*,
+          shown by rich tabs (mac/rich-tabs on; RICH_TABS=no in the config turns this off)
   notify: a Mac notification (session needs you / finished while no tab shows it)
   seen:   any Claude tab (local or on the server) showing "done" turns idle once it has been in front of
           the user for ~2 s (iTerm itself only clears it on a keystroke)
@@ -49,6 +51,7 @@ NAME = CONFIG.get("SERVER_NAME") or "server"           # for messages
 HOST = CONFIG.get("SERVER_SSH_HOST") or NAME           # ssh host of the server
 SERVER_HOME = home_path(CONFIG.get("SERVER_HOME") or str(HOME), HOME).rstrip("/")
 SERVER_ROOT = home_path(CONFIG.get("PROJECTS_DIR") or "~/projects", SERVER_HOME).rstrip("/")  # on the server
+RICH_TABS = (CONFIG.get("RICH_TABS") or "yes").lower() not in ("no", "off", "false", "0")
 SYNC_SETTING = CONFIG.get("LAPTOP_SYNC_DIR") or "~/remote-sync"
 TEST_ROOT = Path(home_path(SYNC_SETTING, HOME))
 RSYNC = CONFIG.get("RSYNC") or "/opt/homebrew/bin/rsync"
@@ -85,7 +88,7 @@ tell application "iTerm2"
     repeat with t in tabs of w
       repeat with s in sessions of t
         set v to ""@VIEW_VAR@
-        set out to out & (tty of s) & (ASCII character 31) & v & (ASCII character 31) & (contents of s) & (ASCII character 30)
+        set out to out & (tty of s) & (ASCII character 31) & v & (ASCII character 31) & (contents of s) & (ASCII character 31) & (unique id of s) & (ASCII character 30)
       end repeat
     end repeat
   end repeat
@@ -173,6 +176,59 @@ def it2(*args):
     return r.stdout.strip() if r.returncode == 0 else None
 
 
+VIEWS = {}       # iTerm session id -> server session its status line showed at the last scan
+TAB_SENT = {}    # iTerm session id -> (server session, {variable: value}) last written to the tab
+TAB_RESET = [0.0, None]  # when everything was last written, and to which iTerm process
+TAB_RESEND = 300  # write everything again this often
+STATUS_COLORS = {"working": ("#ff9500", "#ff9500"), "waiting": ("#5e9fff", "#5e9fff"), "idle": ("#00d75f", "#888888")}
+
+
+def do_tabinfo(req):
+    """Write each tab's folder and activity line into iTerm variables, only where they changed."""
+    tabs, sessions = req.get("tabs"), req.get("sessions")
+    if not isinstance(tabs, dict) or not isinstance(sessions, dict):
+        return
+    pid = subprocess.run(["pgrep", "-ax", "iTerm2"], capture_output=True, text=True).stdout.split()
+    if pid != TAB_RESET[1]:  # iTerm restarted: the variables are gone
+        TAB_RESET[:] = [time.time(), pid]
+        TAB_SENT.clear()
+    elif time.time() - TAB_RESET[0] > TAB_RESEND:
+        TAB_RESET[0] = time.time()
+        for tab, old in TAB_SENT.items():
+            TAB_SENT[tab] = (old[0], {})
+    for tab in set(TAB_SENT) - set(tabs):  # no server session there any more
+        del TAB_SENT[tab]
+        for var in ("user.ccFolder", "user.ccStatus", "user.ccColor", "user.ccDetail"):
+            it2("session", "set-var", var, '""', "-s", tab)
+    for tab, sid in tabs.items():
+        if not re.fullmatch(r"[0-9A-F-]{36}", tab):
+            continue
+        if VIEWS.get(tab) in sessions:  # another session opened in this tab through the agent view
+            sid = VIEWS[tab]
+        info = sessions.get(sid)
+        if not isinstance(info, dict):
+            info = {}
+        colors = STATUS_COLORS.get(info.get("status"))
+        folder = str(info.get("folder") or "")[:80]
+        # the session's own status, not iTerm's: that one turns idle once you have looked at the tab, even if
+        # the session still waits for an answer
+        new = {"user.ccFolder": folder and folder + " · ", "user.ccStatus": info["status"] if colors else "",
+               "user.ccColor": colors[1] if colors else "", "user.ccDetail": str(info.get("detail") or "")[:200]}
+        old = TAB_SENT.get(tab, (None, {}))
+        TAB_SENT[tab] = (sid, new)
+        for var, value in new.items():
+            if value != old[1].get(var):  # it2 reads the value as JSON if it can: always pass a JSON string
+                it2("session", "set-var", var, json.dumps(value, ensure_ascii=False), "-s", tab)
+        if sid != old[0]:  # a tab just opened has no status until the session's next event: start with the known one
+            try:
+                empty = json.loads(it2("session", "get-status", "-s", tab) or "{}").get("status", "") is None
+            except ValueError:
+                empty = False
+            if colors and empty:
+                it2("session", "set-status", "-s", tab, "--status=" + info["status"],
+                    "--dot-color=" + colors[0], "--text-color=" + colors[1])
+
+
 def focused_tab():
     """The iTerm session in front of the user (None if iTerm isn't the frontmost app)."""
     asn = subprocess.run(["lsappinfo", "front"], capture_output=True, text=True).stdout.strip()
@@ -211,9 +267,10 @@ def iterm_view():
         if re.search(r"(^|/)et\b.*" + re.escape(HOST), cmd):
             et_ttys.add("tty" + tty if not tty.startswith("tty") else tty)
     out = []
+    VIEWS.clear()
     for rec in r.stdout.split("\x1e"):
         parts = rec.split("\x1f")
-        if len(parts) != 3:
+        if len(parts) != 4:
             continue
         tty, var, text = parts[0].strip().removeprefix("/dev/"), parts[1].strip(), parts[2]
         if not re.fullmatch(r"ttys\d{3,4}", tty) or not (var or tty in et_ttys):
@@ -223,8 +280,13 @@ def iterm_view():
             m = VIEW_ID.search(line)
             if m:
                 sid = m.group(1)
+        if sid != "-":
+            VIEWS[parts[3].strip()] = sid
         out.append(f"{tty}={sid}")
     return sorted(out)
+
+
+INBOX_CMD = "cc mac-inbox tabs" if RICH_TABS else "cc mac-inbox"
 
 
 def main():
@@ -237,7 +299,7 @@ def main():
         server = keep_running(server, MAC_SERVER, "hf-mac-server", mac_log)
         tunnel = keep_running(tunnel, MAC_TUNNEL, "mac tunnel", mac_log)
         try:
-            r = subprocess.run(SSH + [HOST, "cc mac-inbox"], capture_output=True, text=True, timeout=60)
+            r = subprocess.run(SSH + [HOST, INBOX_CMD], capture_output=True, text=True, timeout=60)
         except subprocess.TimeoutExpired:
             r = None
         if r is None or r.returncode != 0:
@@ -252,6 +314,12 @@ def main():
                 do_sync(str(req.get("src", "")))
             elif req.get("action") == "status" and isinstance(req.get("hook"), dict):
                 do_status(req.get("tabs") or [], req["hook"])
+            elif req.get("action") == "tabinfo" and RICH_TABS:
+                try:
+                    if subprocess.run(["pgrep", "-axq", "iTerm2"]).returncode == 0:
+                        do_tabinfo(req)
+                except (subprocess.TimeoutExpired, OSError) as e:
+                    log(f"tab info failed: {e}")
             elif req.get("action") == "notify":
                 notify(str(req.get("text", ""))[:200])
                 log(f"notified {str(req.get('text', ''))[:200]!r}")

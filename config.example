@@ -64,6 +64,11 @@ ITERM_TAB_PROFILE=
 # Letters, digits and _ only. Empty: not set. Default: ccremote
 ITERM_USER_VAR=ccremote
 
+# Rich tabs: hf-bridge gives each iTerm2 tab the folder, status and current activity (or question) of its
+# session, for the three-line tabs that `mac/rich-tabs on` sets up. no: turned off, nothing is sent
+# (`mac/rich-tabs off` puts iTerm's old tabs back). Restart hf-bridge after a change. Default: yes
+RICH_TABS=yes
+
 # Python 3.9+ that runs hf-bridge and hf-mac-server. macOS remembers the Automation permission
 # (to read iTerm) per binary, so a Python that package upgrades don't replace keeps it.
 # Default: /usr/bin/python3

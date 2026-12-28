@@ -1,0 +1,94 @@
+#!/usr/bin/env python3
+"""rich-tabs - three-line iTerm2 tabs for server sessions: name / folder · status / what it is doing or asking.
+
+  mac/rich-tabs on [--bar left|top] [--width 220]   show them in windows that use the default profile
+  mac/rich-tabs off                                 put the settings back as they were before `on`
+  mac/rich-tabs status                              print the current settings
+
+hf-bridge fills in the text; RICH_TABS=no in ~/.config/claude-code-remote-terminal/config stops that.
+Needs iTerm2 3.7.10+, its Python API (Settings > General > Magic > Enable Python API) and the `iterm2` Python
+module (iTerm's own Python runtime is found by itself). The tab bar position applies to all iTerm windows.
+"""
+import argparse, asyncio, glob, json, os, sys
+
+HOME = os.path.expanduser("~")
+BACKUP = HOME + "/.config/claude-code-remote-terminal/rich-tabs-backup.json"
+
+try:
+    import iterm2
+    from iterm2 import rpc
+    from iterm2.preferences import PreferenceKey, async_get_preference, async_set_preference
+except ImportError:
+    found = [p for d in ("/.config/iterm2/AppSupport", "/Library/Application Support/iTerm2")
+             for p in sorted(glob.glob(HOME + d + "/uv/venvs/*/bin/python"), reverse=True)]
+    if not found or os.environ.get("RICH_TABS_REEXEC"):
+        sys.exit("rich-tabs: no Python with the `iterm2` module found (python3 -m pip install iterm2)")
+    os.execve(found[0], [found[0], os.path.abspath(__file__), *sys.argv[1:]], {**os.environ, "RICH_TABS_REEXEC": "1"})
+
+META = ('\\(iterm2.escape_html(string: user.ccFolder?))'
+        '<font color="\\(user.ccColor)">\\(iterm2.escape_html(string: user.ccStatus?))</font>')
+PROFILE = {
+    "Tab Content Layout": [{"id": "builtin.title", "size": "regular"}, {"id": "cc.meta", "size": "small"},
+                           {"id": "cc.detail", "size": "small"}],
+    # autoName: the session's own title without the job name ("(mosh-client)") iTerm appends
+    "Tab Content Lines": {"builtin.title": {"text": "\\(autoName)"},
+                          "cc.meta": {"text": META, "html": True, "secondary": True},
+                          "cc.detail": {"text": "\\(user.ccDetail)", "secondary": True}},
+    "Show Rich Tab Content": True,
+}
+# iTerm's own lines (TabContentLayout.defaultLayout): setting a property to null crashes 3.7.10
+DEFAULT_LAYOUT = [{"id": "builtin.title", "size": "regular"}] + [
+    {"id": "builtin." + i, "size": "small"} for i in ("subtitle", "directory", "job")]
+PREFS = ("TabViewType", "LeftTabBarWidth")   # TabViewType: 0 top, 1 bottom, 2 left, 3 right
+
+
+async def read(conn):
+    profile = await iterm2.Profile.async_get_default(conn)
+    props = profile.all_properties
+    return profile.guid, {"profile": {k: props.get(k) for k in PROFILE},
+                          "prefs": {k: await async_get_preference(conn, PreferenceKey(k)) for k in PREFS}}
+
+
+async def write(conn, guid, new):
+    # one property per request: iTerm 3.7.10 may apply only the last of several
+    for key, value in new["profile"].items():
+        r = await asyncio.wait_for(
+            rpc.async_set_profile_properties_json(conn, None, [(key, json.dumps(value))], [guid]), 10)
+        if r.set_profile_property_response.status != 0:
+            sys.exit(f"rich-tabs: iTerm refused {key!r}")
+    for key, value in new["prefs"].items():
+        await async_set_preference(conn, PreferenceKey(key), value)
+
+
+async def run(conn):
+    guid, now = await read(conn)
+    if ARGS.cmd == "on":
+        if not os.path.exists(BACKUP):  # keep the first one: a second `on` must not save our own settings
+            os.makedirs(os.path.dirname(BACKUP), exist_ok=True)
+            with open(BACKUP, "w") as f:
+                json.dump({"guid": guid, **now}, f, indent=1)
+        prefs = {"LeftTabBarWidth": ARGS.width, "TabViewType": 2} if ARGS.bar == "left" else {"TabViewType": 0}
+        await write(conn, guid, {"profile": PROFILE, "prefs": prefs})
+    elif ARGS.cmd == "off":
+        if not os.path.exists(BACKUP):
+            sys.exit("rich-tabs: not turned on by this script (no " + BACKUP + ")")
+        with open(BACKUP) as f:
+            old = json.load(f)
+        show = bool(old["profile"].pop("Show Rich Tab Content"))
+        old["profile"] = {"Show Rich Tab Content": show,
+                          "Tab Content Layout": old["profile"].get("Tab Content Layout") or DEFAULT_LAYOUT,
+                          "Tab Content Lines": old["profile"].get("Tab Content Lines") or {}}
+        old["prefs"] = {k: 0 if v is None and k == "TabViewType" else v for k, v in old["prefs"].items()}
+        await write(conn, old["guid"], old)
+        os.remove(BACKUP)
+    guid, now = await read(conn)
+    print(json.dumps(now, indent=1, ensure_ascii=False))
+
+
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("cmd", choices=("on", "off", "status"))
+    ap.add_argument("--bar", choices=("left", "top"), default="left")
+    ap.add_argument("--width", type=int, default=220)
+    ARGS = ap.parse_args()
+    iterm2.run_until_complete(run)
