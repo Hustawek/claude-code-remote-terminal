@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """rich-tabs - three-line iTerm2 tabs for server sessions: name / folder · status / what it is doing or asking.
 
-  mac/rich-tabs on [--bar left|top] [--width 220]   show them in windows that use the default profile
+  mac/rich-tabs on [--bar left|top] [--width 220]   show them in the open windows and in new ones
   mac/rich-tabs off                                 put the settings back as they were before `on`
   mac/rich-tabs status                              print the current settings
 
@@ -49,40 +49,70 @@ async def read(conn):
                           "prefs": {k: await async_get_preference(conn, PreferenceKey(k)) for k in PREFS}}
 
 
-async def write(conn, guid, new):
+async def set_profile(conn, guid, key, value):
     # one property per request: iTerm 3.7.10 may apply only the last of several
-    for key, value in new["profile"].items():
-        r = await asyncio.wait_for(
-            rpc.async_set_profile_properties_json(conn, None, [(key, json.dumps(value))], [guid]), 10)
-        if r.set_profile_property_response.status != 0:
-            sys.exit(f"rich-tabs: iTerm refused {key!r}")
+    r = await asyncio.wait_for(
+        rpc.async_set_profile_properties_json(conn, None, [(key, json.dumps(value))], [guid]), 10)
+    if r.set_profile_property_response.status != 0:
+        sys.exit(f"rich-tabs: iTerm refused {key!r}")
+
+
+async def followed(conn, default):
+    """Profiles to change: a window shows rich tabs as one profile says, the one it was opened with or, after iTerm
+    restarted, its first tab's. So the default one and every profile the open tabs were made from."""
+    app = await iterm2.async_get_app(conn)
+    guids = {default}
+    for window in app.windows:
+        for tab in window.tabs:
+            for session in tab.sessions:
+                props = (await session.async_get_profile()).all_properties
+                guids.add(props.get("Original Guid") or props.get("Guid"))
+    known = {p.guid for p in await iterm2.PartialProfile.async_query(conn)}
+    return [g for g in guids if g in known]
+
+
+async def write(conn, guids, new):
     for key, value in new["prefs"].items():
         await async_set_preference(conn, PreferenceKey(key), value)
+    # The API only stores preferences: open windows keep the old tab bar until something redraws them. A change of
+    # the rich content does, so flip it to the opposite first; the pauses keep iTerm from merging the two changes.
+    show = bool(new["profile"]["Show Rich Tab Content"])
+    for guid in guids:
+        await set_profile(conn, guid, "Show Rich Tab Content", not show)
+    await asyncio.sleep(0.7)
+    for guid in guids:
+        for key in ("Tab Content Layout", "Tab Content Lines"):
+            await set_profile(conn, guid, key, new["profile"][key])
+        await set_profile(conn, guid, "Show Rich Tab Content", show)
+    await asyncio.sleep(0.7)
 
 
 async def run(conn):
-    guid, now = await read(conn)
+    default, now = await read(conn)
+    if ARGS.cmd == "status":
+        print(json.dumps(now, indent=1, ensure_ascii=False))
+        return
     if ARGS.cmd == "on":
         if not os.path.exists(BACKUP):  # keep the first one: a second `on` must not save our own settings
             os.makedirs(os.path.dirname(BACKUP), exist_ok=True)
             with open(BACKUP, "w") as f:
-                json.dump({"guid": guid, **now}, f, indent=1)
+                json.dump({"guid": default, **now}, f, indent=1)
         prefs = {"LeftTabBarWidth": ARGS.width, "TabViewType": 2} if ARGS.bar == "left" else {"TabViewType": 0}
-        await write(conn, guid, {"profile": PROFILE, "prefs": prefs})
-    elif ARGS.cmd == "off":
+        await write(conn, await followed(conn, default), {"profile": PROFILE, "prefs": prefs})
+    else:
         if not os.path.exists(BACKUP):
             sys.exit("rich-tabs: not turned on by this script (no " + BACKUP + ")")
         with open(BACKUP) as f:
             old = json.load(f)
-        show = bool(old["profile"].pop("Show Rich Tab Content"))
-        old["profile"] = {"Show Rich Tab Content": show,
-                          "Tab Content Layout": old["profile"].get("Tab Content Layout") or DEFAULT_LAYOUT,
-                          "Tab Content Lines": old["profile"].get("Tab Content Lines") or {}}
-        old["prefs"] = {k: 0 if v is None and k == "TabViewType" else v for k, v in old["prefs"].items()}
-        await write(conn, old["guid"], old)
+        profile = {"Show Rich Tab Content": bool(old["profile"].get("Show Rich Tab Content")),
+                   "Tab Content Layout": old["profile"].get("Tab Content Layout") or DEFAULT_LAYOUT,
+                   "Tab Content Lines": old["profile"].get("Tab Content Lines") or {}}
+        prefs = {k: 0 if v is None and k == "TabViewType" else v for k, v in old["prefs"].items()}
+        await write(conn, await followed(conn, old["guid"]), {"profile": profile, "prefs": prefs})
         os.remove(BACKUP)
-    guid, now = await read(conn)
-    print(json.dumps(now, indent=1, ensure_ascii=False))
+    _, now = await read(conn)
+    bar = {0: "top", 1: "bottom", 2: "left", 3: "right"}.get(now["prefs"]["TabViewType"])
+    print("rich tabs", "on" if now["profile"]["Show Rich Tab Content"] else "off", "- tab bar:", bar)
 
 
 if __name__ == "__main__":

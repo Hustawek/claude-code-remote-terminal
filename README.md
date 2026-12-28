@@ -186,7 +186,8 @@ mac/rich-tabs on --bar top    # keep the tab bar on top
 mac/rich-tabs off             # your previous tab settings again
 ```
 
-They apply to windows opened with the default profile; the tab bar position applies to all windows.
+Open windows change right away. Run it again if a tab uses a profile it didn't have open before; the tab bar
+position applies to all windows.
 `RICH_TABS=no` in the config stops the updates.
 
 An optional tab icon for server sessions: save this as
