@@ -198,8 +198,9 @@ def do_tabinfo(req):
             TAB_SENT[tab] = (old[0], {})
     for tab in set(TAB_SENT) - set(tabs):  # no server session there any more
         del TAB_SENT[tab]
-        for var in ("user.ccFolder", "user.ccStatus", "user.ccColor", "user.ccDetail"):
-            it2("session", "set-var", var, '""', "-s", tab)
+        for var, value in (("user.ccNamed", "0"), ("user.ccFolder", '""'), ("user.ccStatus", '""'),
+                           ("user.ccColor", '""'), ("user.ccDetail", '""')):
+            it2("session", "set-var", var, value, "-s", tab)
     for tab, sid in tabs.items():
         if not re.fullmatch(r"[0-9A-F-]{36}", tab):
             continue
@@ -212,7 +213,9 @@ def do_tabinfo(req):
         folder = str(info.get("folder") or "")[:80]
         # the session's own status, not iTerm's: that one turns idle once you have looked at the tab, even if
         # the session still waits for an answer
-        new = {"user.ccFolder": folder and folder + " · ", "user.ccStatus": info["status"] if colors else "",
+        # ccName replaces the tab's title, which Claude starts with a symbol; ccNamed (0/1) says whether there is one
+        name = str(info.get("name") or "")[:120]
+        new = {"user.ccName": name, "user.ccNamed": int(bool(name)), "user.ccFolder": folder and folder + " · ", "user.ccStatus": info["status"] if colors else "",
                "user.ccColor": colors[1] if colors else "", "user.ccDetail": str(info.get("detail") or "")[:200]}
         old = TAB_SENT.get(tab, (None, {}))
         TAB_SENT[tab] = (sid, new)

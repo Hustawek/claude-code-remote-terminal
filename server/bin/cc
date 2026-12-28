@@ -450,7 +450,7 @@ cmd_mac_inbox() {
   [ "${1:-}" != tabs ] || tab_info
 }
 
-# One more request line for hf-bridge: the folder, status and activity line of the session in each attached
+# One more request line for hf-bridge: the name, folder, status and activity line of the session in each attached
 # laptop tab, for iTerm's rich tabs. {"action":"tabinfo","tabs":{<iTerm session id>:<bgid>},"sessions":{<bgid>:{…}}}
 # Claude writes `detail` in the job's state.json (what it is doing, or its question); nothing here costs tokens.
 # That file is Claude's own and undocumented: anything missing or odd in it just leaves the text empty.
@@ -482,6 +482,7 @@ tab_info() {
       ((.detail // "") | tostring | gsub("[[:cntrl:]]+"; " ") | gsub("^ +| +$"; "")) as $d
       | ($d | startswith("(idle")) as $fresh
       | {($id): {
+          name: ((.name // "") | tostring | gsub("[[:cntrl:]]+"; " ")),
           folder: ((.cwd // "") | folder),
           status: (if $fresh then "idle" elif .tempo == "active" then "working" elif .tempo == "blocked" then "waiting" else "idle" end),
           detail: (if $fresh or (((.updatedAt // "") | age) > $hours) then "" else $d[:200] end)

@@ -30,8 +30,8 @@ META = ('\\(iterm2.escape_html(string: user.ccFolder?))'
 PROFILE = {
     "Tab Content Layout": [{"id": "builtin.title", "size": "regular"}, {"id": "cc.meta", "size": "small"},
                            {"id": "cc.detail", "size": "small"}],
-    # autoName: the session's own title without the job name ("(mosh-client)") iTerm appends
-    "Tab Content Lines": {"builtin.title": {"text": "\\(autoName)"},
+    # the server session's name; elsewhere autoName: the tab's title without the job name iTerm appends
+    "Tab Content Lines": {"builtin.title": {"text": "\\(user.ccNamed? ? user.ccName? : autoName)"},
                           "cc.meta": {"text": META, "html": True, "secondary": True},
                           "cc.detail": {"text": "\\(user.ccDetail)", "secondary": True}},
     "Show Rich Tab Content": True,
