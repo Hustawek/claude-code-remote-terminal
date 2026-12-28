@@ -13,7 +13,7 @@
 #   cc revive [sid]    list stopped conversations / bring one back as a background session (the /revive skill)
 #   cc serve <port>    dev server on 127.0.0.1:<port> -> https://<TAILNET_HOST>:<port> (tailnet only)
 #   cc mac-sync [dir]  copy this worktree to the laptop's <LAPTOP_SYNC_DIR>/<repo> (a dev server there reloads)
-#   cc mac-inbox       (for hf-bridge) take pending laptop requests
+#   cc mac-inbox [tabs] (for hf-bridge) take pending laptop requests; `tabs`: plus what each tab's session is about
 #   cc viewing <tty=id>...  (for hf-bridge) which session each laptop window shows (read off the status line)
 #   cc status-event    (hook) hook JSON -> iTerm tab status on the laptop, or a laptop notification
 #   cc trust <dir>     pre-accept workspace trust (used by claude-rc@ units too)
@@ -447,6 +447,46 @@ cmd_mac_inbox() {
     [ -e "$f" ] || continue
     cat "$f" && rm -f "$f"
   done
+  [ "${1:-}" != tabs ] || tab_info
+}
+
+# One more request line for hf-bridge: the folder, status and activity line of the session in each attached
+# laptop tab, for iTerm's rich tabs. {"action":"tabinfo","tabs":{<iTerm session id>:<bgid>},"sessions":{<bgid>:{…}}}
+# Claude writes `detail` in the job's state.json (what it is doing, or its question); nothing here costs tokens.
+# That file is Claude's own and undocumented: anything missing or odd in it just leaves the text empty.
+TAB_DETAIL_HOURS=72  # older activity lines are left out
+tab_info() {
+  local t tag id tabs='{}' ids=() files=() seen=" "
+  for t in "$TAGS"/*.iterm; do
+    tag=${t%.iterm}
+    [ -e "$t" ] && [ -f "$tag.bgid" ] && [ ! -e "$tag.exit" ] && kill -0 "$(cat "$tag" 2>/dev/null)" 2>/dev/null || continue
+    id=$(<"$tag.bgid")
+    [[ $id =~ ^[0-9a-f]{8}$ ]] || continue
+    ids+=("$(sed 's/^[^:]*://' "$t")" "$id")
+  done
+  # sessions reached inside a tab through the agent view are known only from the last `cc viewing` report
+  for id in "${ids[@]}" $(jq -r '.windows[]? // empty' "$HOME/.cache/cc/viewing.json" 2>/dev/null); do
+    [[ $id =~ ^[0-9a-f]{8}$ && $seen != *" $id "* ]] || continue
+    seen+="$id "
+    [ ! -f "$HOME/.claude/jobs/$id/state.json" ] || files+=("$HOME/.claude/jobs/$id/state.json")
+  done
+  tabs=$(jq -cn '[$ARGS.positional | _nwise(2) | {(.[0]): .[1]}] | add // {}' --args "${ids[@]}") || return 0
+  [ ${#files[@]} -gt 0 ] || files=(/dev/null)
+  jq -cn --argjson tabs "$tabs" --arg root "$ROOT" --arg rootname "$ROOT_NAME" --argjson hours "$TAB_DETAIL_HOURS" '
+    def folder:
+      if . == $root then $rootname
+      elif startswith($root + "/") then .[($root | length) + 1:] | sub("/\\.claude/worktrees/"; " › ")
+      else split("/") | last // "" end;
+    def age: (sub("\\.[0-9]+Z$"; "Z") | fromdateiso8601) as $t | (now - $t) / 3600;
+    [inputs | . as $s | (input_filename | split("/") | .[-2]) as $id | try (
+      ((.detail // "") | tostring | gsub("[[:cntrl:]]+"; " ") | gsub("^ +| +$"; "")) as $d
+      | ($d | startswith("(idle")) as $fresh
+      | {($id): {
+          folder: ((.cwd // "") | folder),
+          status: (if $fresh then "idle" elif .tempo == "active" then "working" elif .tempo == "blocked" then "waiting" else "idle" end),
+          detail: (if $fresh or (((.updatedAt // "") | age) > $hours) then "" else $d[:200] end)
+        }}) catch empty]
+    | {action: "tabinfo", tabs: $tabs, sessions: (add // {})}' "${files[@]}" 2>/dev/null || true
 }
 
 # Used by the Mac's hf-bridge: which session each iTerm window connected to the server shows right now.
@@ -578,7 +618,7 @@ case "${1:-pick}" in
   revive)    shift; cmd_revive "${1:-}" ;;
   serve)     shift; cmd_serve "$@" ;;
   mac-sync)  shift; cmd_mac_sync "${1:-}" ;;
-  mac-inbox) cmd_mac_inbox ;;
+  mac-inbox) shift; cmd_mac_inbox "${1:-}" ;;
   status-event) cmd_status_event; exit 0 ;;
   config)    shift; cmd_config "${1:-}" ;;
   *)         echo "usage: cc {pick|new [folder]|resume [folder]|agents|env {ls|add|rm} [folder]|trust <dir>|reap-tag <tag>|reap-idle|lifecycle}" >&2; exit 2 ;;
